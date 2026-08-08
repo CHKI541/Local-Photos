@@ -946,7 +946,7 @@ function isNewerVersion(latest, current) {
 }
 
 app.get('/api/check-update', (req, res) => {
-    let currentVersion = '2.2.0';
+    let currentVersion = '2.3.1';
     try {
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
         if (pkg && pkg.version) currentVersion = pkg.version;

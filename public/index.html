@@ -91,6 +91,11 @@
                         <span id="facesStatusText" data-i18n="header_analyzing_faces">Analizando caras...</span>
                     </div>
 
+                    <!-- Reescaneo manual: útil cuando el escaneo automático al abrir está apagado -->
+                    <button id="btnHeaderRescan" class="header-action-btn" data-i18n-title="header_rescan_title" data-i18n-aria-label="header_rescan_title">
+                        <i class="fa-solid fa-arrows-rotate"></i>
+                    </button>
+
                     <!-- Densidad de la cuadrícula -->
                     <div class="grid-density-group" role="group" data-i18n-aria-label="density_group_label">
                         <button class="density-btn" data-density="small" data-i18n-title="density_small_title"><i class="fa-solid fa-table-cells"></i></button>
@@ -354,7 +359,7 @@
                             <h3 data-i18n="settings_update_title">Versión y Actualizaciones</h3>
                             <p data-i18n="settings_update_description">Comprueba si hay una nueva versión disponible en GitHub.</p>
                             <div class="add-folder-form" style="margin-top: 10px;">
-                                <span id="appVersionBadge" style="font-weight: 600; font-size: 0.95rem; color: var(--text-secondary); display: flex; align-items: center; background: rgba(99, 102, 241, 0.1); padding: 6px 12px; border-radius: 6px;">Local Photos v2.2.1</span>
+                                <span id="appVersionBadge" style="font-weight: 600; font-size: 0.95rem; color: var(--text-secondary); display: flex; align-items: center; background: rgba(99, 102, 241, 0.1); padding: 6px 12px; border-radius: 6px;">Local Photos v2.3.1</span>
                                 <button id="btnCheckUpdate" type="button" class="settings-btn-secondary" data-i18n="settings_check_update_button"><i class="fa-solid fa-arrows-rotate"></i> Buscar actualización</button>
                             </div>
                             <div id="updateStatusNotice" style="display: none; margin-top: 12px; padding: 10px 14px; border-radius: 8px; font-size: 0.9rem; border: 1px solid transparent;"></div>

@@ -512,7 +512,13 @@ function renderYearNav(wrappers) {
             const rect = w.getBoundingClientRect();
             const top = rect.top - viewportRect.top + pageViewport.scrollTop;
             const date = w.dataset.repDate ? new Date(w.dataset.repDate) : null;
-            return date ? { top, date } : null;
+            // Guardamos también el ELEMENTO del grupo: su posición real en el DOM es la única
+            // fuente de verdad que nunca queda vieja. Las alturas medidas acá abajo se calculan
+            // con los grupos aún SIN hidratar (placeholders con altura estimada); a medida que
+            // el usuario hace scroll y los grupos se hidratan, esas alturas cambian y el mapeo
+            // barra→scroll se desfasa. Al soltar en un mes, guardando el elemento podemos saltar
+            // a su posición REAL del momento, así el mes del tooltip y el que aparece coinciden.
+            return date ? { top, date, el: w } : null;
         })
         .filter(Boolean);
     if (checkpoints.length === 0) return;
@@ -615,10 +621,28 @@ function updateYearNavCurrent() {
     placedYearLabels.forEach(yl => yl.el.classList.toggle('current', yl === current));
 }
 
+// Vuelve a medir la posición REAL de cada grupo (y el rango de scroll) desde el DOM vivo.
+// Se llama al empezar a interactuar con la barra (hover/arrastre), porque entre el
+// render inicial y ese momento el usuario pudo haber scrolleado y los grupos se
+// hidrataron a su altura real: si siguiéramos usando las alturas estimadas del render,
+// el punto al que salta la barra no coincidiría con el mes del tooltip.
+function refreshYearNavMetrics() {
+    if (!yearNavState) return;
+    const vp = yearNavState.pageViewport;
+    const vpTop = vp.getBoundingClientRect().top;
+    const st = vp.scrollTop;
+    // Lecturas seguidas de getBoundingClientRect (sin escrituras en el medio): el navegador
+    // hace un solo reflow y cachea el resto, así que aunque haya muchos grupos es barato.
+    for (const cp of yearNavState.checkpoints) {
+        if (cp.el) cp.top = cp.el.getBoundingClientRect().top - vpTop + st;
+    }
+    yearNavState.maxScroll = Math.max(1, vp.scrollHeight - vp.clientHeight);
+    yearNavState.navHeight = yearNavState.navContainer.clientHeight || yearNavState.navHeight;
+}
+
 function yearNavPositionFromClientY(clientY) {
     const rect = yearNavState.navContainer.getBoundingClientRect();
     const y = Math.max(0, Math.min(yearNavState.navHeight, clientY - rect.top));
-    const scrollTopTarget = (y / yearNavState.navHeight) * yearNavState.maxScroll;
 
     // La fecha del tooltip se elige por el checkpoint cuya posición EN LA BARRA está
     // más cerca del cursor (no por distancia de scroll). Los grupos de la última
@@ -633,22 +657,38 @@ function yearNavPositionFromClientY(clientY) {
         const d = Math.abs(cpNavY - y);
         if (d < minDist) { minDist = d; closest = cp; }
     }
-    return { y, scrollTopTarget, date: closest.date };
+    return { y, checkpoint: closest, date: closest.date };
 }
 
 function updateYearNavScrubber(clientY, shouldScroll) {
     if (!yearNavState) return;
-    const { y, scrollTopTarget, date } = yearNavPositionFromClientY(clientY);
+    const { y, checkpoint, date } = yearNavPositionFromClientY(clientY);
     yearNavState.handleEl.style.top = y + 'px';
     yearNavState.tooltipEl.style.top = y + 'px';
     yearNavState.tooltipEl.textContent = (window.appConfig && window.appConfig.sortByHebrewDate)
         ? formatHebrewMonthYear(date) : formatMonthYear(date);
-    if (shouldScroll) yearNavState.pageViewport.scrollTop = scrollTopTarget;
+    // Se salta a la posición REAL, VIVA del grupo elegido (el mismo cuyo mes muestra el
+    // tooltip), no a un pixel proporcional calculado con alturas que quedaron viejas. Así el
+    // mes al que se llega es SIEMPRE el que anuncia el tooltip. (Antes: el tooltip miraba un
+    // mapeo y el scroll otro, y al hidratarse los grupos ambos se desfasaban → "aprieto en un
+    // mes y aparece otro".)
+    if (shouldScroll && checkpoint && checkpoint.el) {
+        const vp = yearNavState.pageViewport;
+        const vpTop = vp.getBoundingClientRect().top;
+        const liveTop = checkpoint.el.getBoundingClientRect().top - vpTop + vp.scrollTop;
+        vp.scrollTop = liveTop;
+    }
 }
 
 function wireYearNavInteraction() {
     const navContainer = document.getElementById('timelineScrollNav');
 
+    // Al entrar el puntero a la barra volvemos a medir las posiciones reales de los grupos,
+    // así el mes del tooltip ya sale bien desde el primer movimiento (y no con el mapeo viejo).
+    navContainer.addEventListener('mouseenter', () => {
+        if (!yearNavState || yearNavDragging) return;
+        refreshYearNavMetrics();
+    });
     navContainer.addEventListener('mousemove', (e) => {
         if (!yearNavState || yearNavDragging) return;
         navContainer.classList.add('hovering');
@@ -661,6 +701,7 @@ function wireYearNavInteraction() {
         if (!yearNavState) return;
         yearNavDragging = true;
         navContainer.classList.add('scrubbing');
+        refreshYearNavMetrics();
         updateYearNavScrubber(e.clientY, true);
         e.preventDefault();
     });
@@ -668,6 +709,7 @@ function wireYearNavInteraction() {
         if (!yearNavState || !e.touches[0]) return;
         yearNavDragging = true;
         navContainer.classList.add('scrubbing');
+        refreshYearNavMetrics();
         updateYearNavScrubber(e.touches[0].clientY, true);
     }, { passive: true });
     navContainer.addEventListener('touchmove', (e) => {
@@ -1536,7 +1578,7 @@ function wireSettingsPage() {
                         updateNotice.style.background = 'rgba(99, 102, 241, 0.08)';
                         updateNotice.style.borderColor = 'rgba(99, 102, 241, 0.2)';
                         updateNotice.style.color = 'var(--text-primary)';
-                        updateNotice.textContent = t('update_already_latest', { version: res ? res.latestVersion : '2.2.1' });
+                        updateNotice.textContent = t('update_already_latest', { version: res ? res.latestVersion : '2.3.1' });
                     }
                 }
             } catch (e) {
@@ -1588,6 +1630,7 @@ async function pollScanStatus() {
     }
 
     updateFacesIndicator();
+    updateRescanButton();
 }
 
 async function updateFacesIndicator() {
@@ -1626,6 +1669,45 @@ function startScanStatusPolling() {
             refreshActiveView();
         }
     }, 2500);
+}
+
+// Botón de reescaneo manual del header. Sirve sobre todo cuando "Escanear al abrir"
+// está apagado: dispara el mismo escaneo que "Guardar y escanear ahora", sin salir de
+// la vista actual. Mientras escanea, el ícono gira y el botón queda deshabilitado; el
+// polling de estado lo vuelve a habilitar solo al terminar.
+function updateRescanButton() {
+    const btn = document.getElementById('btnHeaderRescan');
+    if (!btn) return;
+    const scanning = !!(window.scanStatus && window.scanStatus.scanning);
+    btn.disabled = scanning;
+    btn.classList.toggle('is-scanning', scanning);
+    const icon = btn.querySelector('i');
+    if (icon) icon.classList.toggle('fa-spin', scanning);
+    btn.title = scanning ? t('header_rescan_scanning') : t('header_rescan_title');
+}
+
+function wireHeaderRescan() {
+    const btn = document.getElementById('btnHeaderRescan');
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+        if (window.scanStatus && window.scanStatus.scanning) {
+            Toast.info(t('toast_scan_already'));
+            return;
+        }
+        try {
+            const res = await API.post('/api/scan/start', {});
+            if (res && res.status === 'already_scanning') {
+                Toast.info(t('toast_scan_already'));
+            } else {
+                Toast.success(t('toast_scan_started'));
+                window.scanStatus.scanning = true;
+                updateRescanButton();
+            }
+            pollScanStatus();
+        } catch (e) {
+            Toast.error(e.message || String(e));
+        }
+    });
 }
 
 // ============================== Densidad de la cuadrícula ==============================
@@ -1922,6 +2004,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     wireGlobalKeyboard();
     wireLangSwitcher();
     wireYearNavInteraction();
+    wireHeaderRescan();
 
     // Se carga la config ANTES del primer render para que la agrupación por fecha hebrea
     // (si está activada) se aplique desde el arranque, sin un re-render visible.

@@ -298,6 +298,8 @@ ul { list-style: none; }
     transition: background-color 0.15s;
 }
 .header-action-btn:hover { background-color: var(--hover-pill-bg); }
+.header-action-btn:disabled { opacity: 0.55; cursor: default; }
+.header-action-btn.is-scanning { color: var(--google-blue); }
 
 .header-profile-circle {
     width: 36px; height: 36px;

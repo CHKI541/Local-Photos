@@ -23,6 +23,33 @@ Desde la versión anterior de este handoff pasó lo siguiente (todo **revisado y
 
 ---
 
+## 🆕 ACTUALIZACIÓN (2026-08-08) — v2.3.0 y v2.3.1 (leer antes de tocar `app.js`/`ui-helpers.js`)
+
+Dos tandas nuevas, ambas **probadas en vivo** y ya escritas en disco. **No pisar.**
+
+- **v2.3.0** (hecha en otra conversación — ver `INSTRUCCIONES_v2.3.0.md`): fechas hebreas en la
+  **hora real de captura (UTC)** para no restar un día/año por zona horaria; mes hebreo estable
+  (nombre, no número → sin `NaN`); panel de info visible en hebreo (RTL); y **"Escanear al abrir"**
+  ahora es opcional (por defecto **apagado**, la app abre al instante con el índice guardado).
+  Tocó: `ui-helpers.js`, `app.js`, `lightbox.js`, `style.css`, `index.html`, `i18n.js`,
+  `server.js`, `database.js`. **La conversión de fecha hebrea quedó CORRECTA — no rehacerla.**
+
+- **v2.3.1** (esta tanda — ver `INSTRUCCIONES_v2.3.1.md`): **(a)** arreglo de la **barra de tiempo
+  del costado (scrubber)**: apretabas en un mes y saltaba a otro, porque medía las posiciones una
+  sola vez (con alturas estimadas) y se desfasaban al hidratarse la grilla. Ahora salta a la
+  posición **real y viva** del grupo del tooltip (`refreshYearNavMetrics`, checkpoints con `el`,
+  scroll al elemento). **(b)** **botón de reescaneo manual** ⟳ en el header
+  (`#btnHeaderRescan`, `wireHeaderRescan`, `updateRescanButton`).
+  Tocó SOLO: `app.js` (scrubber + botón), `index.html`, `i18n.js`, `style.css`, `package.json` (→2.3.1).
+  **No tocó nada de la fecha hebrea de la v2.3.0.**
+
+👉 Si vas a editar `public/app.js`: las funciones del scrubber (`renderYearNav`,
+`yearNavPositionFromClientY`, `updateYearNavScrubber`, `refreshYearNavMetrics`) y las del botón de
+reescaneo (`wireHeaderRescan`, `updateRescanButton`) son de v2.3.1 — conservalas. En
+`public/ui-helpers.js`, toda la sección de fechas hebreas es de v2.3.0 — conservala.
+
+---
+
 ## PARTE 0 — Reglas para no pisarnos (importante)
 
 1. **Antes de reescribir un archivo completo, leé la PARTE 3** (lista de cambios de Claude
