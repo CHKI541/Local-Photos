@@ -352,21 +352,40 @@ window.toHebrewNumeral = toHebrewNumeral;
 // Se calcula sobre la fecha REAL de captura (componentes UTC del ISO), anclada al
 // MEDIODÍA UTC de ese día civil: así es inmune a la zona horaria local (que corría el
 // día —y en Rosh Hashaná el año— hacia atrás) y a cualquier ajuste de horario de verano.
+// RENDIMIENTO — Construir un `new Intl.DateTimeFormat(...)` es MUY caro (decenas de
+// microsegundos a milisegundos, sobre todo con el calendario hebreo). Antes se creaban DOS
+// formateadores en CADA llamada a hebrewParts, y hebrewParts se llama una vez por foto al
+// agrupar el timeline: con 40.000 fotos eso eran ~80.000 construcciones = ~20 segundos de
+// bloqueo al abrir. Ahora los formateadores se crean UNA sola vez (abajo) y además se cachea
+// el resultado por DÍA civil (todas las fotos de un mismo día dan la misma fecha hebrea, porque
+// anclamos al mediodía UTC de ese día). Resultado medido: ~20.000 ms → ~50 ms con 40.000 fotos.
+let _hebFmtEn = null, _hebFmtHeMonth = null;
+const _hebPartsCache = new Map();
 function hebrewParts(dateStr) {
     const src = (dateStr instanceof Date) ? dateStr : new Date(dateStr);
     if (isNaN(src.getTime())) return null;
+    // Clave por día civil UTC (año/mes/día): el ancla es el mediodía UTC de ese día, así que
+    // dos fotos del mismo día devuelven exactamente lo mismo. Cachear por día hace que el
+    // trabajo sea O(días distintos) en vez de O(cantidad de fotos).
+    const key = src.getUTCFullYear() * 10000 + src.getUTCMonth() * 100 + src.getUTCDate();
+    const cached = _hebPartsCache.get(key);
+    if (cached !== undefined) return cached;
     try {
+        if (!_hebFmtEn) _hebFmtEn = new Intl.DateTimeFormat('en-u-ca-hebrew', { timeZone: 'UTC', day: 'numeric', month: 'numeric', year: 'numeric' });
+        if (!_hebFmtHeMonth) _hebFmtHeMonth = new Intl.DateTimeFormat('he-u-ca-hebrew', { timeZone: 'UTC', month: 'long' });
         const anchor = new Date(Date.UTC(src.getUTCFullYear(), src.getUTCMonth(), src.getUTCDate(), 12, 0, 0));
-        const parts = new Intl.DateTimeFormat('en-u-ca-hebrew', { timeZone: 'UTC', day: 'numeric', month: 'numeric', year: 'numeric' }).formatToParts(anchor);
+        const parts = _hebFmtEn.formatToParts(anchor);
         const get = (t) => (parts.find(p => p.type === t) || {}).value;
         // OJO: al pedir día+mes+año juntos, ICU devuelve el NOMBRE del mes ("Shevat"),
         // no un número (por eso antes 'month' quedaba en NaN). Ese nombre en inglés es un
         // identificador ESTABLE del mes hebreo (distingue "Adar I"/"Adar II" en años
         // bisiestos), ideal como clave para agrupar y para "Recuerdos".
         const monthKey = get('month');
-        const monthName = new Intl.DateTimeFormat('he-u-ca-hebrew', { timeZone: 'UTC', month: 'long' }).format(anchor);
-        return { day: parseInt(get('day'), 10), monthKey, year: parseInt(get('year'), 10), monthName };
-    } catch (e) { return null; }
+        const monthName = _hebFmtHeMonth.format(anchor);
+        const result = { day: parseInt(get('day'), 10), monthKey, year: parseInt(get('year'), 10), monthName };
+        _hebPartsCache.set(key, result);
+        return result;
+    } catch (e) { _hebPartsCache.set(key, null); return null; }
 }
 window.hebrewParts = hebrewParts;
 

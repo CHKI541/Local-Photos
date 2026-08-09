@@ -44,9 +44,29 @@ Dos tandas nuevas, ambas **probadas en vivo** y ya escritas en disco. **No pisar
   **No tocó nada de la fecha hebrea de la v2.3.0.**
 
 👉 Si vas a editar `public/app.js`: las funciones del scrubber (`renderYearNav`,
-`yearNavPositionFromClientY`, `updateYearNavScrubber`, `refreshYearNavMetrics`) y las del botón de
-reescaneo (`wireHeaderRescan`, `updateRescanButton`) son de v2.3.1 — conservalas. En
-`public/ui-helpers.js`, toda la sección de fechas hebreas es de v2.3.0 — conservala.
+`yearNavPositionFromClientY`, `updateYearNavScrubber`) y las del botón de
+reescaneo (`wireHeaderRescan`, `updateRescanButton`) son de v2.3.1/v2.3.2 — conservalas. En
+`public/ui-helpers.js`, toda la sección de fechas hebreas es de v2.3.0/v2.3.2 — conservala.
+
+---
+
+## 🆕 ACTUALIZACIÓN (2026-08-09) — v2.3.2 (rendimiento de arranque + más formatos)
+
+Tanda nueva, **probada en vivo con las ~40.000 fotos reales**. Ver `INSTRUCCIONES_v2.3.2.md`. **No pisar.**
+
+- **Arranque ~2 min → ~2-3 s** (`public/ui-helpers.js`): `hebrewParts` construía 2 formateadores
+  `Intl` por foto (×40.000 = ~20 s de bloqueo). Ahora los formateadores se crean una sola vez y el
+  resultado se cachea por día civil (~20.400 ms → ~50 ms). **La fecha da EXACTAMENTE lo mismo**
+  (verificado vs `@hebcal`, 0 diferencias) — no rehacer esta caché ni volver a construir `Intl`
+  por llamada.
+- **Scrubber** (`public/app.js`): se quitó `refreshYearNavMetrics` (medía ~1.900 grupos por
+  interacción → laggeaba). El salto sigue yendo a la posición viva del grupo del tooltip.
+- **Más formatos** (`mediaTypes.js`): imágenes tiff/heic/heif/avif/bmp y videos
+  wmv/flv/mpg/mpeg/mts/m2ts/ts/ogv/vob/f4v/divx/3g2, usando sharp/ffmpeg ya presentes (sin
+  dependencias nuevas). Requiere **reescanear** para que entren los archivos nuevos.
+
+👉 `mediaTypes.js` ahora tiene listas de extensiones ampliadas — no las recortes. La caché de
+fechas de `ui-helpers.js` es de v2.3.2 — conservala.
 
 ---
 

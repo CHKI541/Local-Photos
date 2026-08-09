@@ -621,25 +621,6 @@ function updateYearNavCurrent() {
     placedYearLabels.forEach(yl => yl.el.classList.toggle('current', yl === current));
 }
 
-// Vuelve a medir la posición REAL de cada grupo (y el rango de scroll) desde el DOM vivo.
-// Se llama al empezar a interactuar con la barra (hover/arrastre), porque entre el
-// render inicial y ese momento el usuario pudo haber scrolleado y los grupos se
-// hidrataron a su altura real: si siguiéramos usando las alturas estimadas del render,
-// el punto al que salta la barra no coincidiría con el mes del tooltip.
-function refreshYearNavMetrics() {
-    if (!yearNavState) return;
-    const vp = yearNavState.pageViewport;
-    const vpTop = vp.getBoundingClientRect().top;
-    const st = vp.scrollTop;
-    // Lecturas seguidas de getBoundingClientRect (sin escrituras en el medio): el navegador
-    // hace un solo reflow y cachea el resto, así que aunque haya muchos grupos es barato.
-    for (const cp of yearNavState.checkpoints) {
-        if (cp.el) cp.top = cp.el.getBoundingClientRect().top - vpTop + st;
-    }
-    yearNavState.maxScroll = Math.max(1, vp.scrollHeight - vp.clientHeight);
-    yearNavState.navHeight = yearNavState.navContainer.clientHeight || yearNavState.navHeight;
-}
-
 function yearNavPositionFromClientY(clientY) {
     const rect = yearNavState.navContainer.getBoundingClientRect();
     const y = Math.max(0, Math.min(yearNavState.navHeight, clientY - rect.top));
@@ -683,12 +664,6 @@ function updateYearNavScrubber(clientY, shouldScroll) {
 function wireYearNavInteraction() {
     const navContainer = document.getElementById('timelineScrollNav');
 
-    // Al entrar el puntero a la barra volvemos a medir las posiciones reales de los grupos,
-    // así el mes del tooltip ya sale bien desde el primer movimiento (y no con el mapeo viejo).
-    navContainer.addEventListener('mouseenter', () => {
-        if (!yearNavState || yearNavDragging) return;
-        refreshYearNavMetrics();
-    });
     navContainer.addEventListener('mousemove', (e) => {
         if (!yearNavState || yearNavDragging) return;
         navContainer.classList.add('hovering');
@@ -701,7 +676,6 @@ function wireYearNavInteraction() {
         if (!yearNavState) return;
         yearNavDragging = true;
         navContainer.classList.add('scrubbing');
-        refreshYearNavMetrics();
         updateYearNavScrubber(e.clientY, true);
         e.preventDefault();
     });
@@ -709,7 +683,6 @@ function wireYearNavInteraction() {
         if (!yearNavState || !e.touches[0]) return;
         yearNavDragging = true;
         navContainer.classList.add('scrubbing');
-        refreshYearNavMetrics();
         updateYearNavScrubber(e.touches[0].clientY, true);
     }, { passive: true });
     navContainer.addEventListener('touchmove', (e) => {
@@ -1578,7 +1551,7 @@ function wireSettingsPage() {
                         updateNotice.style.background = 'rgba(99, 102, 241, 0.08)';
                         updateNotice.style.borderColor = 'rgba(99, 102, 241, 0.2)';
                         updateNotice.style.color = 'var(--text-primary)';
-                        updateNotice.textContent = t('update_already_latest', { version: res ? res.latestVersion : '2.3.1' });
+                        updateNotice.textContent = t('update_already_latest', { version: res ? res.latestVersion : '2.3.2' });
                     }
                 }
             } catch (e) {
