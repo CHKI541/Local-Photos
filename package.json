@@ -1,6 +1,6 @@
 {
   "name": "local-photos",
-  "version": "2.3.3",
+  "version": "2.3.4",
   "description": "Galería de fotos y videos locales, 100% offline.",
   "main": "electron/main.js",
   "scripts": {

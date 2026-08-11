@@ -638,14 +638,59 @@ app.post('/api/photos/:id/faces', (req, res) => {
 
 app.get('/api/people', (req, res) => {
     const groups = {};
+    const sums = {}; // clusterId -> { sum: Float64Array(128), count } para el centroide (rostro promedio)
     db.faces.forEach(f => {
         if (!f.clusterId) return;
         if (!groups[f.clusterId]) {
             groups[f.clusterId] = { id: f.clusterId, name: db.getClusterName(f.clusterId) || 'Sin nombre', facesCount: 0, coverFace: f };
+            sums[f.clusterId] = { sum: new Float64Array(128), count: 0 };
         }
         groups[f.clusterId].facesCount++;
+        if (Array.isArray(f.descriptor) && f.descriptor.length === 128) {
+            const s = sums[f.clusterId], d = f.descriptor;
+            for (let k = 0; k < 128; k++) s.sum[k] += d[k];
+            s.count++;
+        }
     });
-    res.json(Object.values(groups).sort((a, b) => b.facesCount - a.facesCount));
+
+    const list = Object.values(groups);
+
+    // Orden por PARECIDO — se ordena la lista con una "cadena del vecino más cercano" sobre el
+    // centroide (rostro promedio) de cada persona, arrancando por la persona con más fotos. Así
+    // quedan una al lado de la otra las personas que la IA ve parecidas —que suelen ser la MISMA
+    // persona partida en varios grupos—, y es mucho más fácil encontrarlas y unirlas a mano.
+    const MAX_FOR_SIMILARITY = 2500; // arriba de esto el orden O(k²) sería lento: se ordena por cantidad
+    const withCentroid = list.filter(g => sums[g.id].count > 0);
+    if (withCentroid.length >= 3 && list.length <= MAX_FOR_SIMILARITY) {
+        const cent = {};
+        for (const g of withCentroid) {
+            const s = sums[g.id], c = new Float64Array(128);
+            for (let k = 0; k < 128; k++) c[k] = s.sum[k] / s.count;
+            cent[g.id] = c;
+        }
+        function dist(a, b) { let s = 0; for (let k = 0; k < 128; k++) { const d = a[k] - b[k]; s += d * d; } return s; }
+
+        const remaining = new Set(withCentroid.map(g => g.id));
+        let startId = withCentroid[0].id;
+        for (const g of withCentroid) if (g.facesCount > groups[startId].facesCount) startId = g.id;
+
+        const ordered = [];
+        let currentId = startId;
+        while (currentId) {
+            ordered.push(groups[currentId]);
+            remaining.delete(currentId);
+            let nextId = null, nd = Infinity;
+            const cc = cent[currentId];
+            for (const id of remaining) { const d = dist(cc, cent[id]); if (d < nd) { nd = d; nextId = id; } }
+            currentId = nextId;
+        }
+        // Las poquísimas personas sin descriptor válido van al final, por cantidad de fotos.
+        const noCentroid = list.filter(g => sums[g.id].count === 0).sort((a, b) => b.facesCount - a.facesCount);
+        return res.json([...ordered, ...noCentroid]);
+    }
+
+    // Fallback (biblioteca enorme o muy pocas personas): por cantidad de fotos, como antes.
+    res.json(list.sort((a, b) => b.facesCount - a.facesCount));
 });
 
 app.post('/api/people/:id/name', async (req, res) => {

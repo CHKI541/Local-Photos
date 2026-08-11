@@ -1208,8 +1208,35 @@ function togglePersonSelect(clusterId, card) {
         selectedPeopleIds.add(clusterId);
         card.classList.add('selected');
     }
-    document.getElementById('selectedCountText').textContent = tn('people_selected_count', selectedPeopleIds.size);
-    document.getElementById('btnConfirmMerge').disabled = selectedPeopleIds.size < 2;
+    updateMergeSelectionUI();
+}
+
+// Mantiene sincronizados el contador y el botón de "Agrupar" tanto en el encabezado como en la
+// barra flotante de abajo (así funcionan igual sin importar cuál use la persona).
+function updateMergeSelectionUI() {
+    const count = selectedPeopleIds.size;
+    const countText = tn('people_selected_count', count);
+    const disabled = count < 2;
+    const headerCount = document.getElementById('selectedCountText');
+    const fabCount = document.getElementById('fabSelectedCount');
+    const headerBtn = document.getElementById('btnConfirmMerge');
+    const fabBtn = document.getElementById('fabConfirmMerge');
+    if (headerCount) headerCount.textContent = countText;
+    if (fabCount) fabCount.textContent = countText;
+    if (headerBtn) headerBtn.disabled = disabled;
+    if (fabBtn) fabBtn.disabled = disabled;
+}
+
+async function mergeSelectedPeople() {
+    const clusterIds = Array.from(selectedPeopleIds);
+    if (clusterIds.length < 2) return;
+    try {
+        await API.post('/api/people/merge', { clusterIds });
+        Toast.success(t('toast_merge_success'));
+        loadPeople();
+    } catch (e) {
+        Toast.error(t('toast_merge_error', { error: e.message }));
+    }
 }
 
 function enterPeopleSelectionMode() {
@@ -1218,8 +1245,9 @@ function enterPeopleSelectionMode() {
     document.getElementById('peopleGrid').classList.add('grid-selection-mode');
     document.getElementById('peopleDefaultActions').style.display = 'none';
     document.getElementById('peopleSelectionActions').style.display = 'flex';
-    document.getElementById('selectedCountText').textContent = tn('people_selected_count', 0);
-    document.getElementById('btnConfirmMerge').disabled = true;
+    const fab = document.getElementById('peopleMergeFab');
+    if (fab) fab.style.display = 'flex';
+    updateMergeSelectionUI();
 }
 
 function exitPeopleSelectionMode() {
@@ -1230,6 +1258,8 @@ function exitPeopleSelectionMode() {
     grid.querySelectorAll('.person-card.selected').forEach(el => el.classList.remove('selected'));
     document.getElementById('peopleDefaultActions').style.display = 'flex';
     document.getElementById('peopleSelectionActions').style.display = 'none';
+    const fab = document.getElementById('peopleMergeFab');
+    if (fab) fab.style.display = 'none';
 }
 
 async function loadPersonDetail(personId) {
@@ -1551,7 +1581,7 @@ function wireSettingsPage() {
                         updateNotice.style.background = 'rgba(99, 102, 241, 0.08)';
                         updateNotice.style.borderColor = 'rgba(99, 102, 241, 0.2)';
                         updateNotice.style.color = 'var(--text-primary)';
-                        updateNotice.textContent = t('update_already_latest', { version: res ? res.latestVersion : '2.3.2' });
+                        updateNotice.textContent = t('update_already_latest', { version: res ? res.latestVersion : '2.2.1' });
                     }
                 }
             } catch (e) {
@@ -1762,18 +1792,13 @@ function wirePeoplePage() {
 
     document.getElementById('btnGroupFaces').addEventListener('click', enterPeopleSelectionMode);
     document.getElementById('btnCancelMerge').addEventListener('click', exitPeopleSelectionMode);
+    document.getElementById('btnConfirmMerge').addEventListener('click', mergeSelectedPeople);
 
-    document.getElementById('btnConfirmMerge').addEventListener('click', async () => {
-        const clusterIds = Array.from(selectedPeopleIds);
-        if (clusterIds.length < 2) return;
-        try {
-            await API.post('/api/people/merge', { clusterIds });
-            Toast.success(t('toast_merge_success'));
-            loadPeople();
-        } catch (e) {
-            Toast.error(t('toast_merge_error', { error: e.message }));
-        }
-    });
+    // Barra flotante inferior: mismos botones que arriba, para no tener que volver al tope.
+    const fabConfirm = document.getElementById('fabConfirmMerge');
+    const fabCancel = document.getElementById('fabCancelMerge');
+    if (fabConfirm) fabConfirm.addEventListener('click', mergeSelectedPeople);
+    if (fabCancel) fabCancel.addEventListener('click', exitPeopleSelectionMode);
 
     document.getElementById('btnBackToPeople').addEventListener('click', () => navigateTo('people'));
 

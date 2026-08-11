@@ -87,6 +87,23 @@ NO lo vuelvas a la versión que re-derivaba todos los clusters, o el bug de los 
 
 ---
 
+## 🆕 ACTUALIZACIÓN (2026-08-11) — v2.3.4 (Personas por parecido + barra flotante de merge)
+
+Ver `INSTRUCCIONES_v2.3.4.md`. **Probado en vivo. No pisar.**
+
+- **`GET /api/people`** (`server.js`): ahora ordena las personas por **parecido** (cadena del
+  vecino más cercano sobre los centroides), arrancando por la de más fotos, para que los duplicados
+  de la misma persona queden adyacentes. Tope de seguridad: > 2500 personas → cae a orden por
+  cantidad. Es solo orden de visualización.
+- **Barra flotante de merge** (`index.html` `#peopleMergeFab` + `app.js` + `style.css`): al entrar
+  en modo selección de "Juntar personas" aparece una pastilla fija abajo (✕ · contador · Agrupar)
+  sincronizada con el botón del encabezado, para confirmar sin volver al tope. El merge quedó
+  unificado en `mergeSelectedPeople()` en `app.js`.
+
+👉 No revertir el orden por parecido de `/api/people` ni quitar `#peopleMergeFab`/`mergeSelectedPeople`.
+
+---
+
 ## PARTE 0 — Reglas para no pisarnos (importante)
 
 1. **Antes de reescribir un archivo completo, leé la PARTE 3** (lista de cambios de Claude
