@@ -761,118 +761,84 @@ app.post('/api/faces/cluster', async (req, res) => {
             return s;
         }
 
-        const n = validFaces.length;
-        const faceNames = validFaces.map(face => {
-            if (face.name) return face.name;
-            if (face.clusterId) {
-                const clusterName = db.getClusterName(face.clusterId);
-                if (clusterName) return clusterName;
+        // IMPORTANTE (arreglo v2.3.3) — Este reagrupado SOLO ubica las caras que todavía no
+        // tienen grupo (las recién escaneadas). NUNCA cambia el clusterId de una cara ya
+        // asignada. Antes se recalculaban TODOS los grupos desde cero en cada lote de escaneo,
+        // y eso PISABA las uniones hechas a mano ("juntar personas" / מיזוג אנשים): si el
+        // algoritmo no consideraba dos rostros lo bastante parecidos, los volvía a separar y,
+        // por el remapeo uno-a-uno de ids, solo una parte quedaba en la persona original y el
+        // resto se convertía en personas nuevas. Es decir: "cada varios merges se deshacían los
+        // anteriores". Ahora las asignaciones —y por lo tanto las uniones manuales y los
+        // nombres— son PERMANENTES. Las caras nuevas se agregan al grupo existente más cercano
+        // (dentro del umbral) o forman un grupo nuevo si no encajan. Además es más rápido: en
+        // cada lote solo procesa lo nuevo, no vuelve a recorrer toda la biblioteca.
+        const unassigned = validFaces.filter(f => !f.clusterId);
+
+        // Centroides de los grupos EXISTENTES, a partir de las caras ya asignadas. Estos grupos
+        // quedan "congelados": ni su id ni sus miembros actuales se tocan.
+        const clusterById = new Map();
+        for (const f of validFaces) {
+            if (!f.clusterId) continue;
+            let cl = clusterById.get(f.clusterId);
+            if (!cl) {
+                cl = { id: f.clusterId, descriptorSum: new Float64Array(128), count: 0, name: db.getClusterName(f.clusterId) || f.name || null, photoIds: new Set() };
+                clusterById.set(f.clusterId, cl);
             }
-            return null;
-        });
+            const d = f.descriptor;
+            for (let k = 0; k < 128; k++) cl.descriptorSum[k] += d[k];
+            cl.count++;
+            cl.photoIds.add(f.photoId);
+        }
 
-        const clusters = [];
+        const clusters = Array.from(clusterById.values());
         // Se reutiliza este buffer en cada comparación cara-cluster en vez de crear un
-        // Float32Array(128) nuevo cada vez: con miles de caras y cientos de clusters,
-        // evita millones de asignaciones de memoria innecesarias (menos trabajo para
-        // el recolector de basura durante el cálculo).
+        // Float32Array(128) nuevo cada vez (menos presión sobre el recolector de basura).
         const centroidScratch = new Float32Array(128);
+        let newClusterCounter = 0;
 
-        for (let i = 0; i < n; i++) {
-            const face = validFaces[i];
+        for (let i = 0; i < unassigned.length; i++) {
+            const face = unassigned[i];
             const desc = face.descriptor;
             const photoId = face.photoId;
-            const faceName = faceNames[i];
+            const faceName = face.name || null;
 
-            let bestClusterIdx = -1;
+            let best = null;
             let minDistance = Infinity;
-
             for (let c = 0; c < clusters.length; c++) {
                 const cluster = clusters[c];
-                if (cluster.photoIds.has(photoId)) continue;
+                if (cluster.photoIds.has(photoId)) continue; // dos caras de la misma foto no van al mismo grupo
                 if (faceName && cluster.name && faceName.trim().toLowerCase() !== cluster.name.trim().toLowerCase()) continue;
 
                 for (let k = 0; k < 128; k++) centroidScratch[k] = cluster.descriptorSum[k] / cluster.count;
 
                 const d = distSq(desc, centroidScratch);
-                if (d < minDistance) { minDistance = d; bestClusterIdx = c; }
+                if (d < minDistance) { minDistance = d; best = cluster; }
             }
 
-            if (bestClusterIdx !== -1 && minDistance < epsSq) {
-                const cluster = clusters[bestClusterIdx];
-                for (let k = 0; k < 128; k++) cluster.descriptorSum[k] += desc[k];
-                cluster.count++;
-                cluster.photoIds.add(photoId);
-                cluster.faceIndices.push(i);
-                if (faceName && !cluster.name) cluster.name = faceName;
+            if (best && minDistance < epsSq) {
+                for (let k = 0; k < 128; k++) best.descriptorSum[k] += desc[k];
+                best.count++;
+                best.photoIds.add(photoId);
+                face.clusterId = best.id;
+                if (best.name) face.name = best.name;
             } else {
-                clusters.push({
-                    descriptorSum: Array.from(desc),
-                    count: 1,
-                    photoIds: new Set([photoId]),
-                    faceIndices: [i],
-                    name: faceName || null
-                });
+                newClusterCounter++;
+                const newId = `person_${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${newClusterCounter}`;
+                const cluster = { id: newId, descriptorSum: new Float64Array(128), count: 1, name: faceName, photoIds: new Set([photoId]) };
+                for (let k = 0; k < 128; k++) cluster.descriptorSum[k] = desc[k];
+                clusters.push(cluster);
+                face.clusterId = newId;
+                if (faceName && !db.clusters.find(c => c.id === newId)) db.clusters.push({ id: newId, name: faceName });
             }
 
-            // Este cálculo es O(caras × personas). Con bibliotecas grandes puede tardar
-            // segundos; sin este respiro periódico, el servidor entero dejaría de
-            // responder a CUALQUIER otra petición (miniaturas, navegación...) mientras
-            // dura, que es exactamente el tipo de "se traba" que hay que evitar.
+            // Respiro periódico: el bucle es O(caras nuevas × personas); sin esto el servidor
+            // podría dejar de responder a otras peticiones mientras dura un lote grande.
             if (i % 250 === 0) await new Promise(resolve => setImmediate(resolve));
-        }
-
-        const claimedClusterIds = new Set();
-        const clusterMap = new Map();
-        let clusterCounter = 0;
-
-        for (let c = 0; c < clusters.length; c++) {
-            const cluster = clusters[c];
-            const componentIndices = cluster.faceIndices;
-
-            const clusterCounts = {};
-            for (const idx of componentIndices) {
-                const prevClusterId = validFaces[idx].clusterId;
-                if (prevClusterId) clusterCounts[prevClusterId] = (clusterCounts[prevClusterId] || 0) + 1;
-            }
-
-            const sortedPrevClusters = Object.entries(clusterCounts).sort((a, b) => b[1] - a[1]);
-            let finalClusterId = null;
-            for (const [cId] of sortedPrevClusters) {
-                if (!claimedClusterIds.has(cId)) { finalClusterId = cId; break; }
-            }
-
-            let clusterName = cluster.name;
-            if (finalClusterId) {
-                claimedClusterIds.add(finalClusterId);
-                if (clusterName) {
-                    let dbCluster = db.clusters.find(cl => cl.id === finalClusterId);
-                    if (!dbCluster) db.clusters.push({ id: finalClusterId, name: clusterName });
-                    else dbCluster.name = clusterName;
-                } else {
-                    clusterName = db.getClusterName(finalClusterId);
-                }
-            } else {
-                clusterCounter++;
-                finalClusterId = `person_${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${clusterCounter}`;
-                claimedClusterIds.add(finalClusterId);
-                if (clusterName) db.clusters.push({ id: finalClusterId, name: clusterName });
-            }
-
-            for (const idx of componentIndices) clusterMap.set(idx, { clusterId: finalClusterId, name: clusterName });
-
-            if (c % 250 === 0) await new Promise(resolve => setImmediate(resolve));
-        }
-
-        for (let i = 0; i < n; i++) {
-            const face = validFaces[i];
-            const info = clusterMap.get(i);
-            if (info) { face.clusterId = info.clusterId; face.name = info.name; }
         }
 
         await db.saveAll();
 
-        const activeClusterIds = new Set(Array.from(clusterMap.values()).map(info => info.clusterId));
+        const activeClusterIds = new Set(validFaces.map(f => f.clusterId).filter(Boolean));
         res.json({ success: true, totalClusters: activeClusterIds.size });
     } catch (e) {
         console.error('Error en clustering de caras:', e.message);
@@ -946,7 +912,7 @@ function isNewerVersion(latest, current) {
 }
 
 app.get('/api/check-update', (req, res) => {
-    let currentVersion = '2.3.2';
+    let currentVersion = '2.2.0';
     try {
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
         if (pkg && pkg.version) currentVersion = pkg.version;

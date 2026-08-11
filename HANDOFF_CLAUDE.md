@@ -70,6 +70,23 @@ fechas de `ui-helpers.js` es de v2.3.2 — conservala.
 
 ---
 
+## 🆕 ACTUALIZACIÓN (2026-08-10) — v2.3.3 (arreglo "Juntar personas")
+
+Ver `INSTRUCCIONES_v2.3.3.md`. **Probado en vivo con las 1.774 caras reales. No pisar.**
+
+- **Bug:** "cada varios merges de personas se deshacían los anteriores". Causa: `POST
+  /api/faces/cluster` (en `server.js`) recalculaba TODOS los grupos desde cero en cada lote del
+  escaneo de fondo y reescribía el `clusterId` de todas las caras, pisando las uniones manuales.
+- **Arreglo:** ese endpoint ahora es **incremental** — solo ubica caras **sin grupo** y **nunca
+  reasigna** caras ya agrupadas. Así las uniones manuales y los nombres son permanentes (y es más
+  rápido). Verificado: 4 uniones seguidas + reagrupar entre cada una → las 4 se mantienen; 0 caras
+  asignadas cambian.
+
+👉 En `server.js`, el endpoint `POST /api/faces/cluster` es de v2.3.3 (reagrupado incremental) —
+NO lo vuelvas a la versión que re-derivaba todos los clusters, o el bug de los merges regresa.
+
+---
+
 ## PARTE 0 — Reglas para no pisarnos (importante)
 
 1. **Antes de reescribir un archivo completo, leé la PARTE 3** (lista de cambios de Claude
