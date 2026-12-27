@@ -8,7 +8,7 @@ sharp.concurrency(2); // evita que ráfagas de miniaturas saturen todos los núc
 const archiver = require('archiver');
 const { spawn, execFile } = require('child_process');
 
-let APP_VERSION = '2.4.2';
+let APP_VERSION = '2.4.3';
 try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (pkg && pkg.version) APP_VERSION = pkg.version;
@@ -800,6 +800,16 @@ app.post('/api/faces/activity', (req, res) => {
     const busyMs = req.body && req.body.busyMs !== undefined ? req.body.busyMs : 3500;
     faceEngine.notifyUserActivity(busyMs);
     res.json({ success: true });
+});
+
+app.post('/api/faces/pause', (req, res) => {
+    faceEngine.pause();
+    res.json({ success: true, status: faceEngine.getStatus() });
+});
+
+app.post('/api/faces/resume', (req, res) => {
+    faceEngine.resume();
+    res.json({ success: true, status: faceEngine.getStatus() });
 });
 
 app.post('/api/faces/rescan', async (req, res) => {

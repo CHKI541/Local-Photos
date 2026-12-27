@@ -15,7 +15,10 @@ const WORKER_SCRIPT = resolveUnpackedPath(path.join(__dirname, 'faceWorker.js'))
 const RECYCLE_AFTER_PHOTOS = 1500;
 const IDLE_KILL_MS = 20000;
 const CLUSTER_EVERY_FACES = 120;
-const MAX_CONSECUTIVE_CRASHES = 3;
+const MAX_CONSECUTIVE_CRASHES = 4;
+const PHOTO_TIMEOUT_MS = 20000;
+const AUTO_RECOVER_DELAY_MS = 30000;
+const MAX_AUTO_RECOVERS = 3;
 
 const SLEEP_MS_BY_MODE = {
     eco: 35,
@@ -59,6 +62,7 @@ function createFaceEngine({ scanner, runClustering }) {
 
     let started = false;
     let shuttingDown = false;
+    let userPaused = false;
     let state = avail.available ? 'idle' : 'fallback';
     let worker = null;
     let workerMode = null;
@@ -66,8 +70,11 @@ function createFaceEngine({ scanner, runClustering }) {
     let workerInitPromise = null;
     let workerPhotosProcessed = 0;
     let consecutiveCrashes = 0;
+    let autoRecoverAttempts = 0;
     let nextReqId = 1;
     const pendingReqs = new Map();
+    const photoFailCounts = new Map();
+    let lastWorkerStderr = '';
 
     let userBusyUntil = 0;
     let loopRunning = false;
@@ -78,6 +85,12 @@ function createFaceEngine({ scanner, runClustering }) {
     let queueDirty = false;
     let pendingQueue = [];
     let pendingQueueIdx = 0;
+
+    // Telemetría en vivo para cabecera y tarjeta de Personas
+    let currentPhotoName = null;
+    let skippedErrorCount = 0;
+    let sessionProcessed = 0;
+    let legacyBatchTotal = 0;
 
     // Cache de conteos para /api/faces/status (evita recorrer 40k+ fotos en cada poll)
     const STATUS_COUNTS_TTL_MS = 1500;
@@ -150,11 +163,12 @@ function createFaceEngine({ scanner, runClustering }) {
 
         workerMode = desiredMode;
         workerReady = false;
+        lastWorkerStderr = '';
 
         workerInitPromise = new Promise((resolve, reject) => {
             let settled = false;
             const child = fork(WORKER_SCRIPT, [], {
-                stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+                stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
                 windowsHide: true,
                 env: {
                     ...process.env,
@@ -163,6 +177,21 @@ function createFaceEngine({ scanner, runClustering }) {
                 }
             });
             worker = child;
+
+            if (child.stdout) {
+                child.stdout.on('data', (chunk) => {
+                    try { if (process.stdout && process.stdout.writable) process.stdout.write(chunk); } catch (e) {}
+                });
+            }
+            if (child.stderr) {
+                child.stderr.on('data', (chunk) => {
+                    const txt = chunk ? chunk.toString('utf8') : '';
+                    if (txt) {
+                        lastWorkerStderr = (lastWorkerStderr + txt).slice(-400);
+                    }
+                    try { if (process.stderr && process.stderr.writable) process.stderr.write(chunk); } catch (e) {}
+                });
+            }
 
             const initTimeout = setTimeout(() => {
                 if (!settled) {
@@ -179,8 +208,8 @@ function createFaceEngine({ scanner, runClustering }) {
                     clearTimeout(initTimeout);
                     if (worker === child) {
                         workerReady = true;
-                        consecutiveCrashes = 0;
-                        lastError = null;
+                        // NO reiniciar consecutiveCrashes aquí: solo cuando una foto termina bien,
+                        // para evitar bucles infinitos ante una foto corrupta que tumbe el worker.
                     }
                     if (!settled) { settled = true; resolve(msg.info); }
                 } else if (msg.type === 'result') {
@@ -210,18 +239,26 @@ function createFaceEngine({ scanner, runClustering }) {
             child.on('exit', (code, signal) => {
                 clearTimeout(initTimeout);
                 const wasCurrent = worker === child;
+                const stderrTail = lastWorkerStderr.trim().replace(/\s+/g, ' ').slice(-220);
                 if (wasCurrent) {
                     worker = null;
                     workerReady = false;
                     workerInitPromise = null;
-                    rejectAllPending(new Error(`worker exited (code=${code}, signal=${signal})`));
-                    if (!shuttingDown && state === 'scanning') {
+                    const msg = stderrTail
+                        ? `worker exited (code=${code}, signal=${signal}): ${stderrTail}`
+                        : `worker exited (code=${code}, signal=${signal})`;
+                    rejectAllPending(new Error(msg));
+                    if (!shuttingDown && !userPaused && (state === 'scanning' || state === 'starting')) {
                         consecutiveCrashes++;
+                        lastError = msg;
                     }
                 }
                 if (!settled) {
                     settled = true;
-                    reject(new Error(`Worker ONNX salió durante init (code=${code})`));
+                    const initMsg = stderrTail
+                        ? `Worker ONNX salió durante init (code=${code}): ${stderrTail}`
+                        : `Worker ONNX salió durante init (code=${code})`;
+                    reject(new Error(initMsg));
                 }
             });
 
@@ -254,9 +291,14 @@ function createFaceEngine({ scanner, runClustering }) {
             const timer = setTimeout(() => {
                 if (pendingReqs.has(reqId)) {
                     pendingReqs.delete(reqId);
-                    reject(new Error('timeout processing photo'));
+                    const err = new Error('timeout processing photo');
+                    err.isTimeout = true;
+                    consecutiveCrashes++;
+                    lastError = `Tiempo de espera agotado analizando ${photo.filename || photo.id}`;
+                    killWorker('photo timeout');
+                    reject(err);
                 }
-            }, 30000);
+            }, PHOTO_TIMEOUT_MS);
             if (typeof timer.unref === 'function') timer.unref();
 
             pendingReqs.set(reqId, {
@@ -410,7 +452,11 @@ function createFaceEngine({ scanner, runClustering }) {
         if (facesSinceCluster > 0) {
             facesSinceCluster = 0;
             needsFlush = false;
+            const prevState = state;
+            state = 'clustering';
+            currentPhotoName = null;
             try { await runClustering({ flush: true }); } catch (e) { console.error('[faceEngine] Error en clustering final:', e.message); }
+            finally { if (state === 'clustering') state = prevState; }
             invalidateStatusCounts();
             return;
         }
@@ -429,7 +475,17 @@ function createFaceEngine({ scanner, runClustering }) {
             try {
                 if (db.config.faceRecognitionEnabled === false) {
                     state = 'disabled';
+                    currentPhotoName = null;
                     if (worker) killWorker('disabled');
+                    await flushPendingState();
+                    await sleepInterruptible(5000);
+                    continue;
+                }
+
+                if (userPaused) {
+                    state = 'paused_user';
+                    currentPhotoName = null;
+                    if (worker) killWorker('user paused');
                     await flushPendingState();
                     await sleepInterruptible(5000);
                     continue;
@@ -437,6 +493,7 @@ function createFaceEngine({ scanner, runClustering }) {
 
                 if (scanner && typeof scanner.getIsScanning === 'function' && scanner.getIsScanning()) {
                     state = 'paused_scan';
+                    currentPhotoName = null;
                     queueDirty = true;
                     await flushPendingState();
                     await sleepInterruptible(1500);
@@ -446,14 +503,25 @@ function createFaceEngine({ scanner, runClustering }) {
                 const busyLeft = userBusyUntil - Date.now();
                 if (busyLeft > 0) {
                     state = 'paused_busy';
+                    currentPhotoName = null;
                     await sleepInterruptible(Math.min(2000, busyLeft + 50));
                     continue;
                 }
 
                 if (consecutiveCrashes >= MAX_CONSECUTIVE_CRASHES) {
                     state = 'error';
+                    currentPhotoName = null;
                     await flushPendingState();
-                    await sleepInterruptible(15000);
+                    if (autoRecoverAttempts < MAX_AUTO_RECOVERS) {
+                        await sleepInterruptible(AUTO_RECOVER_DELAY_MS);
+                        if (!shuttingDown && !userPaused && db.config.faceRecognitionEnabled !== false && consecutiveCrashes >= MAX_CONSECUTIVE_CRASHES) {
+                            autoRecoverAttempts++;
+                            consecutiveCrashes = 0;
+                            console.log(`[faceEngine] Reintento automático ${autoRecoverAttempts}/${MAX_AUTO_RECOVERS} tras error del worker...`);
+                        }
+                    } else {
+                        await sleepInterruptible(15000);
+                    }
                     continue;
                 }
 
@@ -461,6 +529,7 @@ function createFaceEngine({ scanner, runClustering }) {
                 if (!photo) {
                     await flushPendingState();
                     state = 'idle';
+                    currentPhotoName = null;
                     if (!idleSince) idleSince = Date.now();
                     if (worker && Date.now() - idleSince >= IDLE_KILL_MS) {
                         killWorker('idle timeout');
@@ -470,14 +539,22 @@ function createFaceEngine({ scanner, runClustering }) {
                 }
 
                 idleSince = 0;
-                state = 'scanning';
+                if (!worker || !workerReady) {
+                    state = 'starting';
+                    currentPhotoName = null;
+                }
                 await ensureWorker();
+                state = 'scanning';
 
                 while (photo && !shuttingDown) {
-                    if (db.config.faceRecognitionEnabled === false) { state = 'disabled'; break; }
-                    if (scanner && scanner.getIsScanning()) { state = 'paused_scan'; queueDirty = true; break; }
-                    if (Date.now() < userBusyUntil) { state = 'paused_busy'; break; }
+                    if (db.config.faceRecognitionEnabled === false) { state = 'disabled'; currentPhotoName = null; break; }
+                    if (userPaused) { state = 'paused_user'; currentPhotoName = null; break; }
+                    if (scanner && scanner.getIsScanning()) { state = 'paused_scan'; currentPhotoName = null; queueDirty = true; break; }
+                    if (Date.now() < userBusyUntil) { state = 'paused_busy'; currentPhotoName = null; break; }
                     if ((db.config.faceScanMode || 'balanced') !== workerMode) break;
+
+                    state = 'scanning';
+                    currentPhotoName = photo.filename || path.basename(photo.path || '') || null;
 
                     try {
                         const res = await sendProcessRequest(photo);
@@ -488,6 +565,11 @@ function createFaceEngine({ scanner, runClustering }) {
                             const added = savePhotoFacesWithMigration(photo, res.faces || []);
                             facesSinceCluster += added;
                         }
+                        photoFailCounts.delete(photo.id);
+                        consecutiveCrashes = 0;
+                        autoRecoverAttempts = 0;
+                        lastError = null;
+                        sessionProcessed++;
                         needsFlush = true;
                         workerPhotosProcessed++;
 
@@ -497,9 +579,24 @@ function createFaceEngine({ scanner, runClustering }) {
                         }
                     } catch (err) {
                         console.warn(`[faceEngine] Error procesando ${photo.filename || photo.id}:`, err.message);
-                        // Si el worker murió, no marcar la foto como escaneada todavía
-                        if (!worker || !workerReady) {
+                        const workerDiedOrTimedOut = !worker || !workerReady || Boolean(err && err.isTimeout);
+                        if (workerDiedOrTimedOut) {
+                            const attempts = (photoFailCounts.get(photo.id) || 0) + 1;
+                            photoFailCounts.set(photo.id, attempts);
+                            if (attempts >= 2) {
+                                // Evitar bucle infinito con una foto corrupta que tumba o cuelga el worker
+                                console.warn(`[faceEngine] Omitiendo definitivamente ${photo.filename || photo.id} tras ${attempts} fallos del worker.`);
+                                if (photo.faceRescanPreserveNames) {
+                                    db.markPhotoFaceUpgradeSkipped(photo.id);
+                                } else {
+                                    db.setPhotoFacesScanned(photo.id, true);
+                                }
+                                photoFailCounts.delete(photo.id);
+                                skippedErrorCount++;
+                                needsFlush = true;
+                            }
                             queueDirty = true;
+                            currentPhotoName = null;
                             break;
                         }
                         if (photo.faceRescanPreserveNames) {
@@ -507,12 +604,17 @@ function createFaceEngine({ scanner, runClustering }) {
                         } else {
                             db.setPhotoFacesScanned(photo.id, true);
                         }
+                        skippedErrorCount++;
                         needsFlush = true;
                     }
 
                     if (facesSinceCluster >= CLUSTER_EVERY_FACES) {
                         facesSinceCluster = 0;
+                        const prevState = state;
+                        state = 'clustering';
+                        currentPhotoName = null;
                         try { await runClustering({ flush: false }); } catch (e) { console.error('[faceEngine] Error en clustering:', e.message); }
+                        finally { if (state === 'clustering') state = prevState; }
                     }
 
                     if (workerPhotosProcessed >= RECYCLE_AFTER_PHOTOS) {
@@ -534,6 +636,7 @@ function createFaceEngine({ scanner, runClustering }) {
                 }
             } catch (err) {
                 lastError = err.message;
+                currentPhotoName = null;
                 console.error('[faceEngine] Error en bucle principal:', err.message);
                 await sleepInterruptible(5000);
             }
@@ -553,12 +656,34 @@ function createFaceEngine({ scanner, runClustering }) {
 
     function applyConfig() {
         consecutiveCrashes = 0;
+        autoRecoverAttempts = 0;
         if (db.config.faceRecognitionEnabled === false) {
             state = 'disabled';
+            currentPhotoName = null;
             killWorker('disabled by user');
         } else if (worker && workerMode !== (db.config.faceScanMode || 'balanced')) {
             killWorker('scan mode changed');
         }
+        invalidateStatusCounts();
+        wake();
+    }
+
+    function pause() {
+        userPaused = true;
+        state = 'paused_user';
+        currentPhotoName = null;
+        killWorker('user paused');
+        invalidateStatusCounts();
+        wake();
+    }
+
+    function resume() {
+        userPaused = false;
+        consecutiveCrashes = 0;
+        autoRecoverAttempts = 0;
+        lastError = null;
+        idleSince = 0;
+        queueDirty = true;
         invalidateStatusCounts();
         wake();
     }
@@ -571,11 +696,15 @@ function createFaceEngine({ scanner, runClustering }) {
 
     async function triggerRescan({ onlyLegacy = false, preserveNames = true } = {}) {
         const marked = await db.markPhotosForFaceRescan({ onlyLegacy, preserveNames });
+        userPaused = false;
         consecutiveCrashes = 0;
+        autoRecoverAttempts = 0;
+        lastError = null;
         idleSince = 0;
         queueDirty = true;
         pendingQueue = [];
         pendingQueueIdx = 0;
+        if (onlyLegacy && marked > 0) legacyBatchTotal = marked;
         invalidateStatusCounts();
         wake();
         return marked;
@@ -583,24 +712,48 @@ function createFaceEngine({ scanner, runClustering }) {
 
     function getStatus() {
         const counts = getStatusCountsCached();
-        let photosPerSec = 0;
-        if (recentTimes.length > 0 && state === 'scanning') {
-            const avgMs = recentTimes.reduce((s, v) => s + v, 0) / recentTimes.length;
-            if (avgMs > 0) photosPerSec = Math.round((1000 / avgMs) * 10) / 10;
+        if (counts.legacyQueuedCount > legacyBatchTotal) {
+            legacyBatchTotal = counts.legacyQueuedCount;
+        } else if (counts.legacyQueuedCount === 0) {
+            legacyBatchTotal = 0;
         }
+
+        const mode = db.config.faceScanMode || 'balanced';
+        const effectiveState = db.config.faceRecognitionEnabled === false
+            ? 'disabled'
+            : (userPaused ? 'paused_user' : state);
+
+        let photosPerSec = 0;
+        if (recentTimes.length > 0 && (effectiveState === 'scanning' || effectiveState === 'clustering')) {
+            const avgMs = recentTimes.reduce((s, v) => s + v, 0) / recentTimes.length;
+            const sleepMs = SLEEP_MS_BY_MODE[mode] || 0;
+            const effMs = avgMs + sleepMs;
+            if (effMs > 0) photosPerSec = Math.round((1000 / effMs) * 10) / 10;
+        }
+        const etaSeconds = (photosPerSec > 0 && counts.unscannedCount > 0)
+            ? Math.round(counts.unscannedCount / photosPerSec)
+            : null;
+
         return {
             engine,
             modelLabel,
-            state: db.config.faceRecognitionEnabled === false ? 'disabled' : state,
-            mode: db.config.faceScanMode || 'balanced',
-            scanning: state === 'scanning',
-            paused: state === 'paused_scan' || state === 'paused_busy',
+            state: effectiveState,
+            mode,
+            scanning: effectiveState === 'scanning' || effectiveState === 'starting' || effectiveState === 'clustering',
+            paused: effectiveState === 'paused_scan' || effectiveState === 'paused_busy' || effectiveState === 'paused_user',
+            userPaused,
             totalEligible: counts.totalEligible,
             scannedCount: counts.scannedCount,
             unscannedCount: counts.unscannedCount,
             legacyCount: counts.legacyCount,
             legacyQueuedCount: counts.legacyQueuedCount,
+            legacyBatchTotal,
             photosPerSec,
+            etaSeconds,
+            currentPhotoName,
+            skippedErrorCount,
+            sessionProcessed,
+            clustersVersion: db.getFacesRevision(),
             workerActive: Boolean(worker && workerReady),
             lastError
         };
@@ -608,6 +761,7 @@ function createFaceEngine({ scanner, runClustering }) {
 
     function shutdown() {
         shuttingDown = true;
+        currentPhotoName = null;
         wake();
         killWorker('shutdown');
     }
@@ -616,6 +770,8 @@ function createFaceEngine({ scanner, runClustering }) {
         engine,
         start,
         wake,
+        pause,
+        resume,
         applyConfig,
         notifyUserActivity,
         triggerRescan,

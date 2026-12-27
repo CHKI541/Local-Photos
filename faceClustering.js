@@ -7,7 +7,7 @@ const { l2Normalize, cosineSimilarity } = require('./faceAlign');
 const TEMPORAL_WINDOW_MS = 2 * 60 * 60 * 1000; // ±2 horas
 const TEMPORAL_BONUS = 0.035;
 const MAX_EXEMPLARS = 5;
-const CW_MAX_BATCH = 2000;
+const CW_MAX_BATCH = 800;
 const CW_ITERATIONS = 8;
 
 function thresholdToCosineSim(clusterThreshold) {
@@ -209,7 +209,7 @@ async function runChineseWhispersStage(items, simThreshold) {
                 adj[j].push({ to: i, w: weight });
             }
         }
-        if (i % 200 === 0) await new Promise(resolve => setImmediate(resolve));
+        if (i % 50 === 0) await new Promise(resolve => setImmediate(resolve));
     }
 
     const labels = new Int32Array(n);

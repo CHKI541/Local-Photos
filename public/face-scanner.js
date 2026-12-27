@@ -138,8 +138,33 @@ async function processOnePhoto(photoId) {
     }
 }
 
+let onnxMonitorWake = null;
+
+function sleepOnnxMonitor(ms) {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise(resolve => {
+        const timer = setTimeout(() => {
+            if (onnxMonitorWake === done) onnxMonitorWake = null;
+            resolve();
+        }, ms);
+        const done = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        onnxMonitorWake = done;
+    });
+}
+
+window.pollFaceStatusNow = function () {
+    if (onnxMonitorWake) {
+        const fn = onnxMonitorWake;
+        onnxMonitorWake = null;
+        fn();
+    }
+};
+
 async function runOnnxStatusMonitor() {
-    let wasScanning = false;
+    let wasActive = false;
     while (true) {
         try {
             const st = await API.get('/api/faces/status');
@@ -148,30 +173,46 @@ async function runOnnxStatusMonitor() {
             window.scanStatus.faceModelLabel = st.modelLabel;
             window.scanStatus.faceState = st.state;
             window.scanStatus.faceMode = st.mode;
-            window.scanStatus.faceScanning = st.scanning || st.paused;
+            window.scanStatus.faceScanning = Boolean(st.scanning || st.paused);
             window.scanStatus.facePaused = Boolean(st.paused);
+            window.scanStatus.faceUserPaused = Boolean(st.userPaused);
             window.scanStatus.faceTotalCount = st.totalEligible || 0;
             window.scanStatus.faceScannedCount = st.scannedCount || 0;
+            window.scanStatus.faceUnscannedCount = st.unscannedCount || 0;
             window.scanStatus.faceLegacyCount = st.legacyCount || 0;
+            window.scanStatus.faceLegacyQueuedCount = st.legacyQueuedCount || 0;
+            window.scanStatus.faceLegacyBatchTotal = st.legacyBatchTotal || 0;
             window.scanStatus.facePhotosPerSec = st.photosPerSec || 0;
+            window.scanStatus.faceEtaSeconds = st.etaSeconds !== undefined ? st.etaSeconds : null;
+            window.scanStatus.faceCurrentPhotoName = st.currentPhotoName || null;
+            window.scanStatus.faceSkippedErrorCount = st.skippedErrorCount || 0;
+            window.scanStatus.faceClustersVersion = st.clustersVersion || 0;
+            window.scanStatus.faceLastError = st.lastError || null;
             window._facesCountFetched = true;
 
-            if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
+            if (typeof updateFacesIndicator === 'function') updateFacesIndicator(st);
             if (typeof updateFaceEngineStatusUI === 'function') updateFaceEngineStatusUI(st);
+            if (typeof updatePeopleScanStatusUI === 'function') updatePeopleScanStatusUI(st);
 
-            // Al terminar un ciclo de escaneo facial, refrescar Personas si está abierta
-            const nowScanning = Boolean(st.scanning);
-            if (wasScanning && !nowScanning && st.unscannedCount === 0) {
-                const peoplePage = document.getElementById('page-people');
-                if (peoplePage && peoplePage.classList.contains('active') && typeof loadPeople === 'function') {
-                    loadPeople();
-                }
+            // Al terminar un ciclo de escaneo facial, refrescar Personas suavemente si está abierta
+            const nowActive = Boolean(st.scanning);
+            const peoplePage = document.getElementById('page-people');
+            const onPeople = Boolean(peoplePage && peoplePage.classList.contains('active'));
+            if (wasActive && !nowActive && st.unscannedCount === 0 && onPeople) {
+                if (typeof refreshPeopleGridSoft === 'function') refreshPeopleGridSoft();
+                else if (typeof loadPeople === 'function') loadPeople();
             }
-            wasScanning = nowScanning;
+            wasActive = nowActive;
 
-            await sleep(document.hidden ? 15000 : (nowScanning ? 2500 : 8000));
+            let delay = 8000;
+            if (document.hidden) {
+                delay = 15000;
+            } else if (nowActive || st.paused) {
+                delay = onPeople && nowActive ? 1500 : 2000;
+            }
+            await sleepOnnxMonitor(delay);
         } catch (e) {
-            await sleep(document.hidden ? 15000 : 10000);
+            await sleepOnnxMonitor(document.hidden ? 15000 : 8000);
         }
     }
 }

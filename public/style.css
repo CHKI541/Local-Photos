@@ -262,8 +262,14 @@ ul { list-style: none; }
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
+    cursor: pointer;
+    transition: filter 0.15s, transform 0.1s;
 }
+.scan-status-pill:hover { filter: brightness(0.95); }
+.scan-status-pill:active { transform: scale(0.98); }
 .scan-status-pill.faces-indicator { background-color: #fef7e0; color: #a15c00; }
+.scan-status-pill.faces-indicator-paused { background-color: var(--hover-pill-bg); color: var(--text-secondary); }
+.scan-status-pill.faces-indicator-error { background-color: #fee2e2; color: #b91c1c; }
 
 .grid-density-group {
     display: flex;
@@ -1357,4 +1363,199 @@ html[dir="rtl"] .lightbox-info-panel:not(.visible) { transform: translateX(-100%
 .lightbox-face-chip-detach:hover {
     background: rgba(239, 68, 68, 0.85);
     color: #fff;
+}
+
+/* ============================== v2.4.3 Tarjeta de Progreso IA en Vivo ============================== */
+
+.people-scan-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 18px;
+    margin-bottom: 18px;
+    border-radius: var(--radius-card, 12px);
+    background: var(--main-bg, #fff);
+    border: 1px solid rgba(79, 70, 229, 0.25);
+    box-shadow: 0 2px 10px rgba(79, 70, 229, 0.06);
+}
+.people-scan-card.is-paused {
+    border-color: var(--border-color, #dadce0);
+    background: var(--sidebar-bg, #f8f9fa);
+    box-shadow: none;
+}
+.people-scan-card.is-error {
+    border-color: rgba(220, 38, 38, 0.35);
+    background: rgba(254, 242, 242, 0.9);
+    box-shadow: none;
+}
+.people-scan-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+}
+.people-scan-card-heading {
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+    flex: 1;
+    min-width: 240px;
+}
+.people-scan-card-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: rgba(79, 70, 229, 0.12);
+    color: var(--google-blue, #4f46e5);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+.people-scan-card.is-paused .people-scan-card-icon {
+    background: var(--hover-pill-bg);
+    color: var(--text-secondary);
+}
+.people-scan-card.is-error .people-scan-card-icon {
+    background: rgba(220, 38, 38, 0.14);
+    color: #b91c1c;
+}
+.people-scan-card-titles { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.people-scan-card-title { font-size: 14px; font-weight: 600; color: var(--text-primary); }
+.people-scan-card.is-error .people-scan-card-title { color: #991b1b; }
+.people-scan-card-subtitle { font-size: 12.5px; color: var(--text-secondary); }
+.people-scan-card-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+}
+.people-scan-mode-chips {
+    display: inline-flex;
+    border: 1px solid var(--border-color, #dadce0);
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--sidebar-bg, #f8f9fa);
+}
+.people-scan-mode-chip {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s;
+}
+.people-scan-mode-chip:hover { color: var(--text-primary); background: var(--hover-pill-bg); }
+.people-scan-mode-chip.active {
+    background: var(--google-blue, #4f46e5);
+    color: #fff;
+}
+.people-scan-action-btn {
+    border: 1px solid var(--border-color, #dadce0);
+    background: var(--main-bg, #fff);
+    color: var(--text-primary);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: background-color 0.15s, border-color 0.15s;
+}
+.people-scan-action-btn:hover { background: var(--hover-pill-bg); border-color: var(--google-blue, #4f46e5); }
+.people-scan-action-btn.is-primary {
+    background: var(--google-blue, #4f46e5);
+    border-color: var(--google-blue, #4f46e5);
+    color: #fff;
+}
+.people-scan-action-btn.is-primary:hover { filter: brightness(0.94); }
+.people-scan-action-btn.is-danger {
+    background: #dc2626;
+    border-color: #dc2626;
+    color: #fff;
+}
+.people-scan-action-btn:disabled { opacity: 0.6; cursor: default; }
+
+.people-scan-bar-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(79, 70, 229, 0.12);
+    overflow: hidden;
+    position: relative;
+}
+.people-scan-card.is-paused .people-scan-bar-track { background: rgba(100, 116, 139, 0.18); }
+.people-scan-card.is-error .people-scan-bar-track { background: rgba(220, 38, 38, 0.15); }
+.people-scan-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--google-blue, #4f46e5), #6366f1);
+    transition: width 0.35s ease;
+    width: 0%;
+}
+.people-scan-card.is-paused .people-scan-bar-fill { background: #64748b; }
+.people-scan-card.is-error .people-scan-bar-fill { background: #dc2626; }
+.people-scan-bar-fill.is-indeterminate {
+    width: 35% !important;
+    animation: lp-scan-indeterminate 1.4s ease-in-out infinite;
+}
+@keyframes lp-scan-indeterminate {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(300%); }
+}
+html[dir="rtl"] .people-scan-bar-fill.is-indeterminate {
+    animation-name: lp-scan-indeterminate-rtl;
+}
+@keyframes lp-scan-indeterminate-rtl {
+    0% { transform: translateX(100%); }
+    100% { transform: translateX(-300%); }
+}
+
+.people-scan-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex-wrap: wrap;
+}
+.people-scan-footer-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex-wrap: wrap;
+}
+.people-scan-current-file {
+    max-width: 360px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.people-scan-error-detail {
+    font-size: 11.5px;
+    color: #991b1b;
+    background: rgba(254, 226, 226, 0.7);
+    padding: 3px 8px;
+    border-radius: 6px;
+    max-width: 100%;
+    word-break: break-word;
+}
+.people-scan-footer-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    white-space: nowrap;
+    margin-inline-start: auto;
 }

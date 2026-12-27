@@ -1300,8 +1300,28 @@ async function updateStorageInfo() {
 let peopleSelectionMode = false;
 let selectedPeopleIds = new Set();
 let currentPeopleSuggestions = [];
+let lastLoadedPeopleRev = -1;
+let lastSoftPeopleRefreshAt = 0;
+let peopleSoftRefreshInFlight = false;
+let pendingPeopleRefreshBanner = false;
+let lastPeopleScanCardKey = '';
 
-function renderPeopleUpgradeBanner(legacyCount, legacyQueuedCount) {
+function formatEta(etaSeconds) {
+    if (typeof etaSeconds !== 'number' || !Number.isFinite(etaSeconds) || etaSeconds <= 0) return '';
+    if (etaSeconds < 60) return t('people_scan_eta_lt_min');
+    const totalMin = Math.max(1, Math.round(etaSeconds / 60));
+    if (totalMin < 60) return t('people_scan_eta_min', { min: totalMin });
+    const hr = Math.floor(totalMin / 60);
+    const min = totalMin % 60;
+    return t('people_scan_eta_hr', { hr, min });
+}
+
+function fmtNum(n) {
+    const val = Number(n) || 0;
+    try { return val.toLocaleString(); } catch (e) { return String(val); }
+}
+
+function renderPeopleUpgradeBanner(legacyCount) {
     const banner = document.getElementById('peopleUpgradeBanner');
     if (!banner) return;
     if (legacyCount > 0) {
@@ -1322,8 +1342,9 @@ function renderPeopleUpgradeBanner(legacyCount, legacyQueuedCount) {
                     const res = await API.post('/api/faces/rescan', { onlyLegacy: true, preserveNames: true });
                     const marked = res.marked || legacyCount;
                     Toast.success(tn('toast_face_rescan_started', marked));
-                    renderPeopleUpgradeBanner(0, marked);
-                    if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
+                    banner.style.display = 'none';
+                    banner.innerHTML = '';
+                    if (typeof window.pollFaceStatusNow === 'function') window.pollFaceStatusNow();
                 } catch (e) {
                     btn.disabled = false;
                     Toast.error(t('toast_face_rescan_error', { error: e.message }));
@@ -1332,18 +1353,222 @@ function renderPeopleUpgradeBanner(legacyCount, legacyQueuedCount) {
         }
         return;
     }
-    if (legacyQueuedCount > 0) {
-        banner.style.display = 'flex';
-        banner.innerHTML = `
-            <div class="people-banner-body">
-                <i class="fa-solid fa-circle-notch fa-spin"></i>
-                <span>${escapeHtml(tn('people_upgrade_in_progress', legacyQueuedCount))}</span>
-            </div>`;
-        return;
-    }
     banner.style.display = 'none';
     banner.innerHTML = '';
 }
+
+function ensurePeopleScanCardStructure(card, st) {
+    const isError = st.state === 'error';
+    const isUserPaused = st.state === 'paused_user';
+    const isPaused = Boolean(st.paused);
+    const mode = st.mode || 'balanced';
+    const btnKind = isError ? 'retry' : (isUserPaused ? 'resume' : 'pause');
+    const cardKey = `${st.state}|${mode}|${btnKind}|${pendingPeopleRefreshBanner ? 1 : 0}`;
+    if (cardKey === lastPeopleScanCardKey && card.firstElementChild) return;
+    lastPeopleScanCardKey = cardKey;
+
+    card.classList.toggle('is-paused', isPaused);
+    card.classList.toggle('is-error', isError);
+
+    let iconHtml = '<i class="fa-solid fa-circle-notch fa-spin"></i>';
+    if (isError) iconHtml = '<i class="fa-solid fa-triangle-exclamation"></i>';
+    else if (isPaused) iconHtml = '<i class="fa-solid fa-pause"></i>';
+
+    const actionIcon = btnKind === 'retry' ? 'fa-rotate-right' : (btnKind === 'resume' ? 'fa-play' : 'fa-pause');
+    const actionLabel = btnKind === 'retry'
+        ? t('people_scan_btn_retry')
+        : (btnKind === 'resume' ? t('people_scan_btn_resume') : t('people_scan_btn_pause'));
+    const actionCls = btnKind === 'retry'
+        ? 'people-scan-action-btn is-danger'
+        : (btnKind === 'resume' ? 'people-scan-action-btn is-primary' : 'people-scan-action-btn');
+
+    const newPeopleBtnHtml = pendingPeopleRefreshBanner
+        ? `<button type="button" class="people-scan-action-btn is-primary" id="btnPeopleShowNew"><i class="fa-solid fa-arrows-rotate"></i> ${escapeHtml(t('people_scan_new_people_btn'))}</button>`
+        : '';
+
+    card.innerHTML = `
+        <div class="people-scan-card-top">
+            <div class="people-scan-card-heading">
+                <div class="people-scan-card-icon">${iconHtml}</div>
+                <div class="people-scan-card-titles">
+                    <div class="people-scan-card-title" id="peopleScanCardTitle"></div>
+                    <div class="people-scan-card-subtitle" id="peopleScanCardSubtitle"></div>
+                </div>
+            </div>
+            <div class="people-scan-card-controls">
+                ${newPeopleBtnHtml}
+                <div class="people-scan-mode-chips" role="group">
+                    <button type="button" class="people-scan-mode-chip ${mode === 'eco' ? 'active' : ''}" data-mode="eco">${escapeHtml(t('settings_face_mode_eco'))}</button>
+                    <button type="button" class="people-scan-mode-chip ${mode === 'balanced' ? 'active' : ''}" data-mode="balanced">${escapeHtml(t('settings_face_mode_balanced'))}</button>
+                    <button type="button" class="people-scan-mode-chip ${mode === 'fast' ? 'active' : ''}" data-mode="fast">${escapeHtml(t('settings_face_mode_fast'))}</button>
+                </div>
+                <button type="button" class="${actionCls}" id="btnPeopleScanToggle" data-action="${btnKind}">
+                    <i class="fa-solid ${actionIcon}"></i> <span>${escapeHtml(actionLabel)}</span>
+                </button>
+            </div>
+        </div>
+        <div class="people-scan-bar-track">
+            <div class="people-scan-bar-fill" id="peopleScanBarFill"></div>
+        </div>
+        <div class="people-scan-card-footer">
+            <div class="people-scan-footer-left" id="peopleScanFooterLeft"></div>
+            <div class="people-scan-footer-right" id="peopleScanFooterRight"></div>
+        </div>`;
+
+    card.querySelectorAll('.people-scan-mode-chip').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const newMode = btn.dataset.mode;
+            try {
+                await API.post('/api/config', { faceScanMode: newMode });
+                if (window.appConfig) window.appConfig.faceScanMode = newMode;
+                if (typeof setFaceScanModeUI === 'function') setFaceScanModeUI(newMode);
+                if (typeof window.pollFaceStatusNow === 'function') window.pollFaceStatusNow();
+            } catch (e) {
+                Toast.error(e.message || String(e));
+            }
+        });
+    });
+
+    const toggleBtn = card.querySelector('#btnPeopleScanToggle');
+    if (toggleBtn) {
+        toggleBtn.addEventListener('click', async () => {
+            toggleBtn.disabled = true;
+            try {
+                const action = toggleBtn.dataset.action;
+                const endpoint = action === 'pause' ? '/api/faces/pause' : '/api/faces/resume';
+                await API.post(endpoint, {});
+                if (typeof window.pollFaceStatusNow === 'function') window.pollFaceStatusNow();
+            } catch (e) {
+                toggleBtn.disabled = false;
+                Toast.error(e.message || String(e));
+            }
+        });
+    }
+
+    const showNewBtn = card.querySelector('#btnPeopleShowNew');
+    if (showNewBtn) {
+        showNewBtn.addEventListener('click', () => {
+            pendingPeopleRefreshBanner = false;
+            lastPeopleScanCardKey = '';
+            refreshPeopleGridSoft();
+        });
+    }
+}
+
+function updatePeopleScanStatusUI(st) {
+    const card = document.getElementById('peopleScanProgressCard');
+    if (!card || !st) return;
+
+    if (st.engine !== 'onnx' || st.state === 'disabled') {
+        card.style.display = 'none';
+        return;
+    }
+
+    // Mostrar si hay fotos pendientes, legacy en cola, error o estado activo/pausado
+    const shouldShow = Boolean(
+        st.unscannedCount > 0 ||
+        st.legacyQueuedCount > 0 ||
+        st.scanning ||
+        st.paused ||
+        st.state === 'error'
+    );
+
+    if (st.legacyCount > 0) {
+        renderPeopleUpgradeBanner(st.legacyCount);
+    } else {
+        const upBanner = document.getElementById('peopleUpgradeBanner');
+        if (upBanner && upBanner.style.display !== 'none') renderPeopleUpgradeBanner(0);
+    }
+
+    // Detectar nuevas personas agrupadas mientras estamos en Personas
+    const peoplePage = document.getElementById('page-people');
+    const onPeople = Boolean(peoplePage && peoplePage.classList.contains('active'));
+    if (onPeople && !peopleSelectionMode && typeof st.clustersVersion === 'number' && st.clustersVersion > lastLoadedPeopleRev && lastLoadedPeopleRev >= 0) {
+        const vp = document.querySelector('.page-viewport');
+        const hasCards = Boolean(document.querySelector('#peopleGrid .person-card'));
+        const nearTop = !vp || vp.scrollTop < 80;
+        const canAutoRefresh = !hasCards || (nearTop && (Date.now() - lastSoftPeopleRefreshAt) >= 15000);
+        if (canAutoRefresh) {
+            pendingPeopleRefreshBanner = false;
+            refreshPeopleGridSoft();
+        } else {
+            pendingPeopleRefreshBanner = true;
+        }
+    } else if (pendingPeopleRefreshBanner && !onPeople) {
+        pendingPeopleRefreshBanner = false;
+    }
+
+    if (!shouldShow) {
+        card.style.display = 'none';
+        lastPeopleScanCardKey = '';
+        return;
+    }
+
+    card.style.display = 'flex';
+    ensurePeopleScanCardStructure(card, st);
+
+    const total = st.totalEligible || 0;
+    const done = st.scannedCount || 0;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const hasLegacyQueue = (st.legacyQueuedCount || 0) > 0;
+
+    let titleText = t('people_scan_title_scanning');
+    if (st.state === 'error') titleText = t('people_scan_title_error');
+    else if (st.state === 'paused_user') titleText = t('people_scan_title_paused_user');
+    else if (st.state === 'paused_busy') titleText = t('people_scan_title_paused_busy');
+    else if (st.state === 'paused_scan') titleText = t('people_scan_title_paused_scan');
+    else if (st.state === 'starting') titleText = t('people_scan_title_starting');
+    else if (st.state === 'clustering') titleText = t('people_scan_title_clustering');
+    else if (hasLegacyQueue) titleText = t('people_scan_title_legacy');
+
+    const subtitleParts = [];
+    if (hasLegacyQueue) {
+        subtitleParts.push(tn('people_scan_legacy_left', st.legacyQueuedCount));
+    }
+    if (total > 0) {
+        subtitleParts.push(t('people_scan_total_progress', { done: fmtNum(done), total: fmtNum(total), pct }));
+    }
+
+    const titleEl = card.querySelector('#peopleScanCardTitle');
+    const subtitleEl = card.querySelector('#peopleScanCardSubtitle');
+    const barEl = card.querySelector('#peopleScanBarFill');
+    const leftEl = card.querySelector('#peopleScanFooterLeft');
+    const rightEl = card.querySelector('#peopleScanFooterRight');
+
+    if (titleEl) titleEl.textContent = titleText;
+    if (subtitleEl) subtitleEl.textContent = subtitleParts.join(' · ');
+
+    if (barEl) {
+        const indeterminate = st.state === 'starting' || st.state === 'clustering';
+        barEl.classList.toggle('is-indeterminate', indeterminate);
+        if (!indeterminate) barEl.style.width = `${pct}%`;
+    }
+
+    if (leftEl) {
+        const leftItems = [];
+        if (st.state === 'error') {
+            leftItems.push(`<span class="people-scan-error-detail">${escapeHtml(st.lastError || t('people_scan_auto_recover_hint'))}</span>`);
+            if (st.lastError) leftItems.push(`<span>${escapeHtml(t('people_scan_auto_recover_hint'))}</span>`);
+        } else if (st.currentPhotoName && st.state === 'scanning') {
+            leftItems.push(`<span class="people-scan-current-file" title="${escapeHtml(st.currentPhotoName)}">${escapeHtml(t('people_scan_processing', { file: st.currentPhotoName }))}</span>`);
+        }
+        if ((st.skippedErrorCount || 0) > 0) {
+            leftItems.push(`<span>${escapeHtml(tn('people_scan_skipped', st.skippedErrorCount))}</span>`);
+        }
+        leftEl.innerHTML = leftItems.join('');
+    }
+
+    if (rightEl) {
+        const rightParts = [];
+        if (st.photosPerSec > 0 && st.scanning) {
+            rightParts.push(t('people_scan_speed', { speed: st.photosPerSec }));
+        }
+        const eta = formatEta(st.etaSeconds);
+        if (eta && st.scanning) rightParts.push(eta);
+        rightEl.textContent = rightParts.join(' · ');
+    }
+}
+window.updatePeopleScanStatusUI = updatePeopleScanStatusUI;
 
 function renderPeopleSuggestionsBanner() {
     const banner = document.getElementById('peopleSuggestionsBanner');
@@ -1413,11 +1638,68 @@ function renderPeopleSuggestionsBanner() {
     }
 }
 
+function renderPeopleGridCards(grid, people) {
+    if (!people || people.length === 0) {
+        grid.innerHTML = renderEmptyState('fa-face-smile', t('empty_people_title'), t('empty_people_text'));
+        return;
+    }
+    grid.innerHTML = people.map(p => `
+        <div class="person-card" data-cluster-id="${escapeHtml(p.id)}">
+            <div class="person-avatar-wrap">
+                <img class="person-avatar" src="/api/face-image/${escapeHtml(p.coverFace.id)}" loading="lazy" decoding="async" alt="${escapeHtml(p.name)}">
+                <div class="person-select-check"><i class="fa-solid fa-check"></i></div>
+            </div>
+            <div class="person-name">${escapeHtml(p.name === 'Sin nombre' ? t('unnamed_person') : p.name)}</div>
+            <div class="person-face-count">${escapeHtml(tn('photo_count', p.facesCount))}</div>
+        </div>`).join('');
+
+    grid.querySelectorAll('.person-card').forEach(card => {
+        card.addEventListener('click', () => {
+            const clusterId = card.dataset.clusterId;
+            if (peopleSelectionMode) {
+                togglePersonSelect(clusterId, card);
+            } else {
+                navigateTo('person-detail', { personId: clusterId });
+            }
+        });
+    });
+}
+
+async function refreshPeopleGridSoft() {
+    if (peopleSoftRefreshInFlight || peopleSelectionMode) return;
+    const grid = document.getElementById('peopleGrid');
+    const peoplePage = document.getElementById('page-people');
+    if (!grid || !peoplePage || !peoplePage.classList.contains('active')) return;
+    peopleSoftRefreshInFlight = true;
+    lastSoftPeopleRefreshAt = Date.now();
+    try {
+        const [people, suggestions, faceStatus] = await Promise.all([
+            API.get('/api/people'),
+            API.get('/api/people/suggestions').catch(() => []),
+            API.get('/api/faces/status').catch(() => null)
+        ]);
+        if (faceStatus && typeof faceStatus.clustersVersion === 'number') {
+            lastLoadedPeopleRev = faceStatus.clustersVersion;
+        }
+        pendingPeopleRefreshBanner = false;
+        currentPeopleSuggestions = Array.isArray(suggestions) ? suggestions : [];
+        renderPeopleSuggestionsBanner();
+        renderPeopleGridCards(grid, people);
+        if (faceStatus) updatePeopleScanStatusUI(faceStatus);
+    } catch (e) {
+        // Silencioso en refresco suave
+    } finally {
+        peopleSoftRefreshInFlight = false;
+    }
+}
+window.refreshPeopleGridSoft = refreshPeopleGridSoft;
+
 async function loadPeople() {
     const reqToken = navRequestToken;
     const grid = document.getElementById('peopleGrid');
     grid.innerHTML = '<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin fa-2x"></i></div>';
     exitPeopleSelectionMode();
+    pendingPeopleRefreshBanner = false;
 
     try {
         const [people, suggestions, faceStatus] = await Promise.all([
@@ -1427,37 +1709,19 @@ async function loadPeople() {
         ]);
         if (reqToken !== navRequestToken) return;
 
+        if (faceStatus && typeof faceStatus.clustersVersion === 'number') {
+            lastLoadedPeopleRev = faceStatus.clustersVersion;
+        }
+        lastSoftPeopleRefreshAt = Date.now();
+
         renderPeopleUpgradeBanner(
-            faceStatus && faceStatus.engine === 'onnx' && faceStatus.legacyCount > 0 ? faceStatus.legacyCount : 0,
-            faceStatus && faceStatus.engine === 'onnx' && faceStatus.legacyQueuedCount > 0 ? faceStatus.legacyQueuedCount : 0
+            faceStatus && faceStatus.engine === 'onnx' && faceStatus.legacyCount > 0 ? faceStatus.legacyCount : 0
         );
+        if (faceStatus) updatePeopleScanStatusUI(faceStatus);
+
         currentPeopleSuggestions = Array.isArray(suggestions) ? suggestions : [];
         renderPeopleSuggestionsBanner();
-
-        if (people.length === 0) {
-            grid.innerHTML = renderEmptyState('fa-face-smile', t('empty_people_title'), t('empty_people_text'));
-            return;
-        }
-        grid.innerHTML = people.map(p => `
-            <div class="person-card" data-cluster-id="${escapeHtml(p.id)}">
-                <div class="person-avatar-wrap">
-                    <img class="person-avatar" src="/api/face-image/${escapeHtml(p.coverFace.id)}" loading="lazy" decoding="async" alt="${escapeHtml(p.name)}">
-                    <div class="person-select-check"><i class="fa-solid fa-check"></i></div>
-                </div>
-                <div class="person-name">${escapeHtml(p.name === 'Sin nombre' ? t('unnamed_person') : p.name)}</div>
-                <div class="person-face-count">${escapeHtml(tn('photo_count', p.facesCount))}</div>
-            </div>`).join('');
-
-        grid.querySelectorAll('.person-card').forEach(card => {
-            card.addEventListener('click', () => {
-                const clusterId = card.dataset.clusterId;
-                if (peopleSelectionMode) {
-                    togglePersonSelect(clusterId, card);
-                } else {
-                    navigateTo('person-detail', { personId: clusterId });
-                }
-            });
-        });
+        renderPeopleGridCards(grid, people);
     } catch (e) {
         if (reqToken !== navRequestToken) return;
         grid.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_people_error_title'), e.message);
@@ -1626,12 +1890,18 @@ function updateFaceEngineStatusUI(st) {
     let extra = '';
     if (st.state === 'disabled') {
         extra = t('settings_face_status_disabled');
-    } else if (st.state === 'paused_scan' || st.state === 'paused_busy') {
+    } else if (st.state === 'error') {
+        extra = t('settings_face_status_error');
+    } else if (st.state === 'clustering') {
+        extra = t('settings_face_status_clustering');
+    } else if (st.state === 'starting') {
+        extra = t('header_analyzing_faces_starting');
+    } else if (st.state === 'paused_scan' || st.state === 'paused_busy' || st.state === 'paused_user') {
         extra = t('settings_face_status_paused');
     } else if (st.scanning && st.totalEligible > 0) {
         extra = st.photosPerSec > 0
-            ? `${st.scannedCount}/${st.totalEligible} · ${st.photosPerSec} img/s`
-            : `${st.scannedCount}/${st.totalEligible}`;
+            ? `${fmtNum(st.scannedCount)}/${fmtNum(st.totalEligible)} · ${st.photosPerSec} img/s`
+            : `${fmtNum(st.scannedCount)}/${fmtNum(st.totalEligible)}`;
     } else if (st.totalEligible > 0 && st.unscannedCount === 0) {
         extra = t('settings_face_status_ready');
     } else {
@@ -1973,11 +2243,15 @@ async function pollScanStatus() {
             const details = status.details || {};
             pill.style.display = 'flex';
             const pct = details.totalFiles > 0 ? Math.round((details.filesProcessed / details.totalFiles) * 100) : 0;
-            pillText.textContent = details.currentAction === 'listing' ? t('header_scanning_listing') : t('header_scanning_pct', { pct });
+            pillText.textContent = details.currentAction === 'listing'
+                ? t('header_scanning_listing')
+                : (details.totalFiles > 0
+                    ? `${t('header_scanning_pct', { pct })} (${fmtNum(details.filesProcessed)}/${fmtNum(details.totalFiles)})`
+                    : t('header_scanning_pct', { pct }));
 
             if (card && document.getElementById('page-timeline').classList.contains('active')) {
                 card.style.display = 'block';
-                document.getElementById('progressPercentText').textContent = details.totalFiles > 0 ? `${pct}% · ${details.filesProcessed}/${details.totalFiles}` : t('header_scanning_listing');
+                document.getElementById('progressPercentText').textContent = details.totalFiles > 0 ? `${pct}% · ${fmtNum(details.filesProcessed)}/${fmtNum(details.totalFiles)}` : t('header_scanning_listing');
                 document.getElementById('progressBarInner').style.width = pct + '%';
                 document.getElementById('progressCurrentFolder').textContent = details.currentFolder ? t('timeline_folder_prefix', { folder: details.currentFolder }) : t('timeline_folder_processing');
                 document.getElementById('progressFileCount').textContent = t('timeline_unchanged_prefix', { count: details.filesUnchanged || 0 });
@@ -1997,10 +2271,11 @@ async function pollScanStatus() {
     }
 }
 
-async function updateFacesIndicator() {
+async function updateFacesIndicator(st) {
     const pill = document.getElementById('facesStatusIndicator');
     const text = document.getElementById('facesStatusText');
     if (!pill || !text) return;
+    const icon = pill.querySelector('i');
 
     if (window.appConfig && window.appConfig.faceRecognitionEnabled === false) {
         window.scanStatus.faceScanning = false;
@@ -2008,30 +2283,74 @@ async function updateFacesIndicator() {
         return;
     }
 
-    if (window.scanStatus.faceTotalCount === 0 && !window._facesCountFetched) {
+    if (st && typeof st.totalEligible === 'number') {
+        window.scanStatus.faceEngine = st.engine;
+        window.scanStatus.faceModelLabel = st.modelLabel;
+        window.scanStatus.faceState = st.state;
+        window.scanStatus.facePaused = Boolean(st.paused);
+        window.scanStatus.faceScanning = Boolean(st.scanning || st.paused);
+        window.scanStatus.faceTotalCount = st.totalEligible;
+        window.scanStatus.faceScannedCount = st.scannedCount;
+        window.scanStatus.faceUnscannedCount = st.unscannedCount;
+        window._facesCountFetched = true;
+    } else if (window.scanStatus.faceTotalCount === 0 && !window._facesCountFetched) {
         window._facesCountFetched = true;
         try {
-            const st = await API.get('/api/faces/status');
-            if (st && typeof st.totalEligible === 'number') {
-                window.scanStatus.faceEngine = st.engine;
-                window.scanStatus.faceModelLabel = st.modelLabel;
-                window.scanStatus.faceState = st.state;
-                window.scanStatus.facePaused = Boolean(st.paused);
-                window.scanStatus.faceTotalCount = st.totalEligible;
-                window.scanStatus.faceScannedCount = st.scannedCount;
-                if (st.unscannedCount > 0) {
-                    window.scanStatus.faceScanning = true;
+            const fetched = await API.get('/api/faces/status');
+            if (fetched && typeof fetched.totalEligible === 'number') {
+                window.scanStatus.faceEngine = fetched.engine;
+                window.scanStatus.faceModelLabel = fetched.modelLabel;
+                window.scanStatus.faceState = fetched.state;
+                window.scanStatus.facePaused = Boolean(fetched.paused);
+                window.scanStatus.faceTotalCount = fetched.totalEligible;
+                window.scanStatus.faceScannedCount = fetched.scannedCount;
+                window.scanStatus.faceUnscannedCount = fetched.unscannedCount;
+                if (fetched.unscannedCount > 0 || fetched.scanning || fetched.state === 'error') {
+                    window.scanStatus.faceScanning = Boolean(fetched.scanning || fetched.paused);
                 }
             }
         } catch (e) {}
     }
 
-    if (window.scanStatus.faceScanning && window.scanStatus.faceTotalCount > 0 && window.scanStatus.faceScannedCount < window.scanStatus.faceTotalCount) {
-        pill.style.display = 'flex';
-        const key = window.scanStatus.facePaused ? 'header_analyzing_faces_paused' : 'header_analyzing_faces_progress';
-        text.textContent = t(key, { done: window.scanStatus.faceScannedCount, total: window.scanStatus.faceTotalCount });
-    } else {
+    const state = window.scanStatus.faceState || '';
+    const total = window.scanStatus.faceTotalCount || 0;
+    const done = window.scanStatus.faceScannedCount || 0;
+    const unscanned = typeof window.scanStatus.faceUnscannedCount === 'number'
+        ? window.scanStatus.faceUnscannedCount
+        : Math.max(0, total - done);
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+
+    const isError = state === 'error';
+    const isPaused = Boolean(window.scanStatus.facePaused || state === 'paused_scan' || state === 'paused_busy' || state === 'paused_user');
+    const isClustering = state === 'clustering';
+    const isStarting = state === 'starting';
+    const shouldShow = state !== 'disabled' && (isError || isClustering || isStarting || isPaused || window.scanStatus.faceScanning || (total > 0 && unscanned > 0));
+
+    pill.classList.toggle('faces-indicator-error', isError);
+    pill.classList.toggle('faces-indicator-paused', !isError && isPaused);
+    pill.title = t('header_analyzing_faces_click_hint');
+
+    if (!shouldShow) {
         pill.style.display = 'none';
+        return;
+    }
+
+    pill.style.display = 'flex';
+    if (isError) {
+        if (icon) icon.className = 'fa-solid fa-triangle-exclamation';
+        text.textContent = t('header_analyzing_faces_error');
+    } else if (isClustering) {
+        if (icon) icon.className = 'fa-solid fa-circle-notch fa-spin';
+        text.textContent = t('header_analyzing_faces_clustering');
+    } else if (isStarting) {
+        if (icon) icon.className = 'fa-solid fa-circle-notch fa-spin';
+        text.textContent = t('header_analyzing_faces_starting');
+    } else if (isPaused) {
+        if (icon) icon.className = 'fa-solid fa-pause';
+        text.textContent = t('header_analyzing_faces_paused', { done: fmtNum(done), total: fmtNum(total) });
+    } else {
+        if (icon) icon.className = 'fa-solid fa-circle-notch fa-spin';
+        text.textContent = t('header_analyzing_faces_pct', { pct, done: fmtNum(done), total: fmtNum(total) });
     }
 }
 
@@ -2136,6 +2455,25 @@ function wireNavigation() {
             navigateTo(item.dataset.page);
         });
     });
+
+    const facesPill = document.getElementById('facesStatusIndicator');
+    if (facesPill) {
+        facesPill.addEventListener('click', () => {
+            const peoplePage = document.getElementById('page-people');
+            if (peoplePage && peoplePage.classList.contains('active')) {
+                const vp = document.querySelector('.page-viewport');
+                if (vp) vp.scrollTop = 0;
+                if (typeof window.pollFaceStatusNow === 'function') window.pollFaceStatusNow();
+            } else {
+                navigateTo('people');
+            }
+        });
+    }
+
+    const scanPill = document.getElementById('scanStatusIndicator');
+    if (scanPill) {
+        scanPill.addEventListener('click', () => navigateTo('timeline'));
+    }
 }
 
 function wireSearch() {

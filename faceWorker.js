@@ -339,7 +339,7 @@ function decodeScrfdOutputs(outputs, detSize, imgW, imgH) {
 }
 
 async function decodeImageBuffer(srcPath, maxSize, needsRotate) {
-    let pipe = sharp(srcPath, { failOn: 'none' });
+    let pipe = sharp(srcPath, { failOn: 'none', limitInputPixels: 100000000 });
     if (needsRotate) pipe = pipe.rotate();
     const { data, info } = await pipe
         .resize(maxSize, maxSize, { fit: 'inside', withoutEnlargement: true })
@@ -347,6 +347,19 @@ async function decodeImageBuffer(srcPath, maxSize, needsRotate) {
         .toColorspace('srgb')
         .raw()
         .toBuffer({ resolveWithObject: true });
+    // Fotos antiguas en blanco y negro (1 canal): expandir a RGB de 3 canales para ONNX
+    if (info.channels === 1) {
+        const pxCount = info.width * info.height;
+        const rgb = Buffer.allocUnsafe(pxCount * 3);
+        for (let i = 0; i < pxCount; i++) {
+            const v = data[i];
+            const dst = i * 3;
+            rgb[dst] = v;
+            rgb[dst + 1] = v;
+            rgb[dst + 2] = v;
+        }
+        return { data: rgb, width: info.width, height: info.height, channels: 3 };
+    }
     return { data, width: info.width, height: info.height, channels: info.channels };
 }
 
@@ -357,6 +370,13 @@ async function processPhoto(msg) {
     const useThumb = Boolean(thumb1600Path && fs.existsSync(thumb1600Path));
     const srcPath = useThumb ? thumb1600Path : filePath;
     if (!srcPath || !fs.existsSync(srcPath)) {
+        return { faces: [], elapsedMs: Date.now() - startMs, skipped: true };
+    }
+    try {
+        if (fs.statSync(srcPath).size === 0) {
+            return { faces: [], elapsedMs: Date.now() - startMs, skipped: true };
+        }
+    } catch (e) {
         return { faces: [], elapsedMs: Date.now() - startMs, skipped: true };
     }
 
@@ -462,6 +482,20 @@ function sendMsg(payload) {
     }
 }
 
+let currentReqId = null;
+
+process.on('uncaughtException', (err) => {
+    const reqId = currentReqId;
+    currentReqId = null;
+    sendMsg({ type: 'error', reqId, message: (err && err.message) ? err.message : String(err) });
+});
+
+process.on('unhandledRejection', (err) => {
+    const reqId = currentReqId;
+    currentReqId = null;
+    sendMsg({ type: 'error', reqId, message: (err && err.message) ? err.message : String(err) });
+});
+
 process.on('message', async (msg) => {
     if (!msg || !msg.type) return;
     if (msg.type === 'init') {
@@ -479,6 +513,7 @@ process.on('message', async (msg) => {
             sendMsg({ type: 'error', reqId: msg.reqId, message: err.message });
         }
     } else if (msg.type === 'process') {
+        currentReqId = msg.reqId;
         try {
             if (!detSession || !recSession) {
                 throw new Error('ONNX sessions not initialized');
@@ -487,6 +522,8 @@ process.on('message', async (msg) => {
             sendMsg({ type: 'result', reqId: msg.reqId, ...res });
         } catch (err) {
             sendMsg({ type: 'error', reqId: msg.reqId, message: err.message });
+        } finally {
+            if (currentReqId === msg.reqId) currentReqId = null;
         }
     } else if (msg.type === 'shutdown') {
         detSession = null;
