@@ -529,9 +529,20 @@ module.exports = {
         const photo = photosById.get(photoId);
         if (photo) {
             photo.facesScanned = scanned;
-            if (scanned && photo.faceRescanPreserveNames !== undefined) {
-                delete photo.faceRescanPreserveNames;
+            if (scanned) {
+                if (photo.faceRescanPreserveNames !== undefined) delete photo.faceRescanPreserveNames;
+                if (photo.faceUpgradeSkipped !== undefined) delete photo.faceUpgradeSkipped;
             }
+            save();
+        }
+    },
+
+    markPhotoFaceUpgradeSkipped(photoId) {
+        const photo = photosById.get(photoId);
+        if (photo) {
+            photo.facesScanned = true;
+            photo.faceUpgradeSkipped = true;
+            if (photo.faceRescanPreserveNames !== undefined) delete photo.faceRescanPreserveNames;
             save();
         }
     },
@@ -544,6 +555,8 @@ module.exports = {
                 const faces = facesByPhotoId.get(p.id) || [];
                 const hasLegacy = faces.some(f => f.modelVersion !== 'onnx_v2' && f.dim !== 512);
                 if (!hasLegacy) continue;
+            } else if (p.faceUpgradeSkipped !== undefined) {
+                delete p.faceUpgradeSkipped;
             }
             p.facesScanned = false;
             p.faceRescanPreserveNames = !!preserveNames;
@@ -556,6 +569,18 @@ module.exports = {
         let count = 0;
         for (const p of db.photos) {
             if (p.trashedAt || p.isVideo) continue;
+            if (!p.facesScanned || p.faceUpgradeSkipped) continue;
+            const faces = facesByPhotoId.get(p.id) || [];
+            if (faces.some(f => f.modelVersion !== 'onnx_v2' && f.dim !== 512)) count++;
+        }
+        return count;
+    },
+
+    getLegacyQueuedCount() {
+        let count = 0;
+        for (const p of db.photos) {
+            if (p.trashedAt || p.isVideo) continue;
+            if (p.facesScanned) continue;
             const faces = facesByPhotoId.get(p.id) || [];
             if (faces.some(f => f.modelVersion !== 'onnx_v2' && f.dim !== 512)) count++;
         }

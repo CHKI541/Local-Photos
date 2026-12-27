@@ -7,7 +7,7 @@ sharp.cache(false); // evita bloqueos EBUSY/EPERM en Windows y reduce uso de RAM
 const archiver = require('archiver');
 const { spawn, execFile } = require('child_process');
 
-let APP_VERSION = '2.4.0';
+let APP_VERSION = '2.4.1';
 try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (pkg && pkg.version) APP_VERSION = pkg.version;

@@ -1246,38 +1246,48 @@ let peopleSelectionMode = false;
 let selectedPeopleIds = new Set();
 let currentPeopleSuggestions = [];
 
-function renderPeopleUpgradeBanner(legacyCount) {
+function renderPeopleUpgradeBanner(legacyCount, legacyQueuedCount) {
     const banner = document.getElementById('peopleUpgradeBanner');
     if (!banner) return;
-    if (!legacyCount || legacyCount <= 0) {
-        banner.style.display = 'none';
-        banner.innerHTML = '';
+    if (legacyCount > 0) {
+        banner.style.display = 'flex';
+        banner.innerHTML = `
+            <div class="people-banner-body">
+                <i class="fa-solid fa-wand-magic-sparkles"></i>
+                <span>${escapeHtml(tn('people_upgrade_banner_text', legacyCount))}</span>
+            </div>
+            <button type="button" class="settings-btn-primary" id="btnUpgradeLegacyFaces">
+                ${escapeHtml(t('people_upgrade_banner_button'))}
+            </button>`;
+        const btn = document.getElementById('btnUpgradeLegacyFaces');
+        if (btn) {
+            btn.addEventListener('click', async () => {
+                btn.disabled = true;
+                try {
+                    const res = await API.post('/api/faces/rescan', { onlyLegacy: true, preserveNames: true });
+                    const marked = res.marked || legacyCount;
+                    Toast.success(tn('toast_face_rescan_started', marked));
+                    renderPeopleUpgradeBanner(0, marked);
+                    if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
+                } catch (e) {
+                    btn.disabled = false;
+                    Toast.error(t('toast_face_rescan_error', { error: e.message }));
+                }
+            });
+        }
         return;
     }
-    banner.style.display = 'flex';
-    banner.innerHTML = `
-        <div class="people-banner-body">
-            <i class="fa-solid fa-wand-magic-sparkles"></i>
-            <span>${escapeHtml(tn('people_upgrade_banner_text', legacyCount))}</span>
-        </div>
-        <button type="button" class="settings-btn-primary" id="btnUpgradeLegacyFaces">
-            ${escapeHtml(t('people_upgrade_banner_button'))}
-        </button>`;
-    const btn = document.getElementById('btnUpgradeLegacyFaces');
-    if (btn) {
-        btn.addEventListener('click', async () => {
-            btn.disabled = true;
-            try {
-                const res = await API.post('/api/faces/rescan', { onlyLegacy: true, preserveNames: true });
-                Toast.success(tn('toast_face_rescan_started', res.marked || legacyCount));
-                banner.style.display = 'none';
-                if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
-            } catch (e) {
-                btn.disabled = false;
-                Toast.error(t('toast_face_rescan_error', { error: e.message }));
-            }
-        });
+    if (legacyQueuedCount > 0) {
+        banner.style.display = 'flex';
+        banner.innerHTML = `
+            <div class="people-banner-body">
+                <i class="fa-solid fa-circle-notch fa-spin"></i>
+                <span>${escapeHtml(tn('people_upgrade_in_progress', legacyQueuedCount))}</span>
+            </div>`;
+        return;
     }
+    banner.style.display = 'none';
+    banner.innerHTML = '';
 }
 
 function renderPeopleSuggestionsBanner() {
@@ -1362,7 +1372,10 @@ async function loadPeople() {
         ]);
         if (reqToken !== navRequestToken) return;
 
-        renderPeopleUpgradeBanner(faceStatus && faceStatus.engine === 'onnx' && faceStatus.legacyCount > 0 ? faceStatus.legacyCount : 0);
+        renderPeopleUpgradeBanner(
+            faceStatus && faceStatus.engine === 'onnx' && faceStatus.legacyCount > 0 ? faceStatus.legacyCount : 0,
+            faceStatus && faceStatus.engine === 'onnx' && faceStatus.legacyQueuedCount > 0 ? faceStatus.legacyQueuedCount : 0
+        );
         currentPeopleSuggestions = Array.isArray(suggestions) ? suggestions : [];
         renderPeopleSuggestionsBanner();
 

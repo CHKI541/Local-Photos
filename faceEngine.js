@@ -74,6 +74,7 @@ function createFaceEngine({ scanner, runClustering }) {
     let wakeResolver = null;
     let facesSinceCluster = 0;
     let idleSince = 0;
+    let queueDirty = false;
 
     // Estadísticas de velocidad
     const recentTimes = [];
@@ -284,11 +285,12 @@ function createFaceEngine({ scanner, runClustering }) {
         for (const p of db.photos) {
             if (!p.trashedAt && !p.isVideo && !p.facesScanned) {
                 const t = p.dateTaken ? new Date(p.dateTaken).getTime() : 0;
-                list.push({ p, t: Number.isFinite(t) ? t : 0 });
+                const priority = p.faceRescanPreserveNames === true ? 1 : 0;
+                list.push({ p, priority, t: Number.isFinite(t) ? t : 0 });
             }
         }
-        // Más recientes primero para que el usuario vea resultados relevantes cuanto antes
-        list.sort((a, b) => b.t - a.t);
+        // Primero las actualizaciones pedidas por el usuario (legacy), luego más recientes primero
+        list.sort((a, b) => (b.priority - a.priority) || (b.t - a.t));
         return list.slice(0, limit).map(x => x.p);
     }
 
@@ -427,11 +429,17 @@ function createFaceEngine({ scanner, runClustering }) {
                     if (scanner && scanner.getIsScanning()) { state = 'paused_scan'; break; }
                     if (Date.now() < userBusyUntil) { state = 'paused_busy'; break; }
                     if ((db.config.faceScanMode || 'balanced') !== workerMode) break;
+                    if (queueDirty) { queueDirty = false; break; }
 
                     try {
                         const res = await sendProcessRequest(photo);
-                        const added = savePhotoFacesWithMigration(photo, res.faces || []);
-                        facesSinceCluster += added;
+                        if (res && res.skipped && photo.faceRescanPreserveNames) {
+                            // No borrar caras previas de una foto offline/inaccesible durante actualización
+                            db.markPhotoFaceUpgradeSkipped(photo.id);
+                        } else {
+                            const added = savePhotoFacesWithMigration(photo, res.faces || []);
+                            facesSinceCluster += added;
+                        }
                         workerPhotosProcessed++;
 
                         if (typeof res.elapsedMs === 'number' && !res.skipped) {
@@ -442,7 +450,11 @@ function createFaceEngine({ scanner, runClustering }) {
                         console.warn(`[faceEngine] Error procesando ${photo.filename || photo.id}:`, err.message);
                         // Si el worker murió, no marcar la foto como escaneada todavía
                         if (!worker || !workerReady) break;
-                        db.setPhotoFacesScanned(photo.id, true);
+                        if (photo.faceRescanPreserveNames) {
+                            db.markPhotoFaceUpgradeSkipped(photo.id);
+                        } else {
+                            db.setPhotoFacesScanned(photo.id, true);
+                        }
                     }
 
                     if (facesSinceCluster >= CLUSTER_EVERY_FACES) {
@@ -499,6 +511,7 @@ function createFaceEngine({ scanner, runClustering }) {
         const marked = await db.markPhotosForFaceRescan({ onlyLegacy, preserveNames });
         consecutiveCrashes = 0;
         idleSince = 0;
+        queueDirty = true;
         wake();
         return marked;
     }
@@ -521,6 +534,7 @@ function createFaceEngine({ scanner, runClustering }) {
             scannedCount: counts.scannedCount,
             unscannedCount: counts.unscannedCount,
             legacyCount: db.getLegacyFacesCount(),
+            legacyQueuedCount: db.getLegacyQueuedCount(),
             photosPerSec,
             workerActive: Boolean(worker && workerReady),
             lastError
