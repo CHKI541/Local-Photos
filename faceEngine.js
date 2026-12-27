@@ -186,12 +186,19 @@ function createFaceEngine({ scanner, runClustering }) {
             if (child.stderr) {
                 child.stderr.on('data', (chunk) => {
                     const txt = chunk ? chunk.toString('utf8') : '';
-                    if (txt) {
-                        lastWorkerStderr = (lastWorkerStderr + txt).slice(-400);
+                    if (txt && lastWorkerStderr.length < 1200) {
+                        lastWorkerStderr = (lastWorkerStderr + txt).slice(0, 1200);
                     }
                     try { if (process.stderr && process.stderr.writable) process.stderr.write(chunk); } catch (e) {}
                 });
             }
+
+            const formatWorkerStderr = (raw) => {
+                if (!raw) return '';
+                const m = raw.match(/Error:[^\r\n]+/);
+                if (m) return m[0].trim().slice(0, 220);
+                return raw.trim().replace(/\s+/g, ' ').slice(0, 220);
+            };
 
             const initTimeout = setTimeout(() => {
                 if (!settled) {
@@ -239,7 +246,7 @@ function createFaceEngine({ scanner, runClustering }) {
             child.on('exit', (code, signal) => {
                 clearTimeout(initTimeout);
                 const wasCurrent = worker === child;
-                const stderrTail = lastWorkerStderr.trim().replace(/\s+/g, ' ').slice(-220);
+                const stderrTail = formatWorkerStderr(lastWorkerStderr);
                 if (wasCurrent) {
                     worker = null;
                     workerReady = false;

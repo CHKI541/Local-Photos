@@ -57,6 +57,80 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npx electron-builder --win --publish never
 
+      - name: Smoke-test packaged Windows ONNX face worker
+        shell: pwsh
+        run: |
+          $script = @'
+          const path = require('path');
+          const os = require('os');
+          const fs = require('fs');
+          const { fork } = require('child_process');
+          const sharp = require('sharp');
+
+          (async () => {
+            const unpackedRoot = path.resolve('dist', 'win-unpacked');
+            const exePath = path.join(unpackedRoot, 'Local Photos.exe');
+            const resUnpacked = path.join(unpackedRoot, 'resources', 'app.asar.unpacked');
+            const workerPath = path.join(resUnpacked, 'faceWorker.js');
+            const modelsDir = path.join(resUnpacked, 'models');
+            const testJpg = path.join(os.tmpdir(), 'lp_ci_smoke.jpg');
+
+            for (const f of [exePath, workerPath, path.join(modelsDir, 'scrfd_2.5g_kps.onnx'), path.join(modelsDir, 'edgeface_xs_gamma_06.onnx')]) {
+              if (!fs.existsSync(f)) throw new Error('Missing packaged file: ' + f);
+            }
+
+            const buf = await sharp({ create: { width: 200, height: 200, channels: 3, background: { r: 80, g: 120, b: 180 } } }).jpeg().toBuffer();
+            fs.writeFileSync(testJpg, buf);
+
+            let out = '';
+            let errOut = '';
+            await new Promise((resolve, reject) => {
+              const child = fork(workerPath, [], {
+                execPath: exePath,
+                stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+                windowsHide: true,
+                env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_NO_WARNINGS: '1' }
+              });
+              const timer = setTimeout(() => {
+                try { child.kill(); } catch (e) {}
+                reject(new Error('Packaged worker smoke test timed out.\nSTDOUT: ' + out + '\nSTDERR: ' + errOut));
+              }, 30000);
+              if (child.stdout) child.stdout.on('data', d => { out += d.toString(); });
+              if (child.stderr) child.stderr.on('data', d => { errOut += d.toString(); });
+              child.on('exit', (code, signal) => {
+                clearTimeout(timer);
+                if (code !== 0) reject(new Error('Packaged worker exited with code=' + code + ' signal=' + signal + '\nSTDOUT: ' + out + '\nSTDERR: ' + errOut));
+              });
+              child.on('message', (msg) => {
+                if (!msg) return;
+                if (msg.type === 'ready') {
+                  console.log('PACKAGED_WORKER_READY:', JSON.stringify(msg.info));
+                  child.send({ type: 'process', reqId: 1, photoId: 'ci_smoke', filePath: testJpg, thumb1600Path: null, origWidth: 200, origHeight: 200 });
+                } else if (msg.type === 'result' && msg.reqId === 1) {
+                  clearTimeout(timer);
+                  console.log('PACKAGED_WORKER_RESULT:', JSON.stringify({ faces: msg.faces.length, skipped: Boolean(msg.skipped), elapsedMs: msg.elapsedMs }));
+                  if (!Array.isArray(msg.faces) || msg.skipped) {
+                    child.send({ type: 'shutdown' });
+                    return reject(new Error('Unexpected smoke result: ' + JSON.stringify(msg)));
+                  }
+                  child.send({ type: 'shutdown' });
+                  resolve();
+                } else if (msg.type === 'error') {
+                  clearTimeout(timer);
+                  try { child.kill(); } catch (e) {}
+                  reject(new Error('Packaged worker error: ' + msg.message + '\nSTDERR: ' + errOut));
+                }
+              });
+              child.send({ type: 'init', mode: 'balanced', modelsDir });
+            });
+
+            fs.rmSync(testJpg, { force: true });
+            console.log('WINDOWS_PACKAGED_WORKER_SMOKE_PASSED');
+          })().catch(err => { console.error(err); process.exit(1); });
+          '@
+          node -e $script
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Publish GitHub Release
         shell: pwsh
         env:

@@ -8,7 +8,7 @@ sharp.concurrency(2); // evita que ráfagas de miniaturas saturen todos los núc
 const archiver = require('archiver');
 const { spawn, execFile } = require('child_process');
 
-let APP_VERSION = '2.4.3';
+let APP_VERSION = '2.4.4';
 try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (pkg && pkg.version) APP_VERSION = pkg.version;

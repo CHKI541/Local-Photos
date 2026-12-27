@@ -1,6 +1,6 @@
 {
   "name": "local-photos",
-  "version": "2.4.3",
+  "version": "2.4.4",
   "description": "Galería de fotos y videos locales, 100% offline.",
   "main": "electron/main.js",
   "scripts": {
@@ -46,8 +46,11 @@
     "asarUnpack": [
       "**/node_modules/sharp/**",
       "**/node_modules/@img/**",
+      "**/node_modules/detect-libc/**",
+      "**/node_modules/semver/**",
       "**/node_modules/ffmpeg-static/**",
       "**/node_modules/onnxruntime-node/**",
+      "**/node_modules/onnxruntime-common/**",
       "models/**",
       "faceWorker.js",
       "faceAlign.js"
