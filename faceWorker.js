@@ -172,20 +172,33 @@ function nms(dets, threshold) {
 
 function fillScrfdTensor(rgbBuf, imgW, imgH, detSize) {
     const plane = detSize * detSize;
+    const plane2 = plane * 2;
     const padVal = -127.5 / 128.0; // (0 - 127.5) / 128.0
-    detTensorBuf.fill(padVal);
-
     const scale = 1.0 / 128.0;
+
     let src = 0;
     for (let y = 0; y < imgH; y++) {
-        let dst = y * detSize;
+        const rowStart = y * detSize;
+        let dst = rowStart;
         for (let x = 0; x < imgW; x++) {
             detTensorBuf[dst] = (rgbBuf[src] - 127.5) * scale;
             detTensorBuf[dst + plane] = (rgbBuf[src + 1] - 127.5) * scale;
-            detTensorBuf[dst + plane * 2] = (rgbBuf[src + 2] - 127.5) * scale;
+            detTensorBuf[dst + plane2] = (rgbBuf[src + 2] - 127.5) * scale;
             src += 3;
             dst++;
         }
+        if (imgW < detSize) {
+            const rowEnd = rowStart + detSize;
+            detTensorBuf.fill(padVal, dst, rowEnd);
+            detTensorBuf.fill(padVal, dst + plane, rowEnd + plane);
+            detTensorBuf.fill(padVal, dst + plane2, rowEnd + plane2);
+        }
+    }
+    if (imgH < detSize) {
+        const padStart = imgH * detSize;
+        detTensorBuf.fill(padVal, padStart, plane);
+        detTensorBuf.fill(padVal, padStart + plane, plane2);
+        detTensorBuf.fill(padVal, padStart + plane2, plane + plane2);
     }
 }
 

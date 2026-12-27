@@ -446,7 +446,7 @@ ul { list-style: none; }
 
 .timeline-container { position: relative; min-height: 200px; }
 
-.timeline-group { margin-bottom: 28px; }
+.timeline-group { margin-bottom: 28px; contain: layout style; }
 .timeline-group-header {
     font-size: 15px;
     font-weight: 500;
@@ -718,7 +718,7 @@ html[dir="rtl"] .year-nav-handle i { transform: scaleX(-1); }
     grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
     gap: 24px 16px;
 }
-.person-card { display: flex; flex-direction: column; align-items: center; gap: 8px; cursor: pointer; text-align: center; position: relative; }
+.person-card { display: flex; flex-direction: column; align-items: center; gap: 8px; cursor: pointer; text-align: center; position: relative; contain: layout style; content-visibility: auto; contain-intrinsic-size: 130px 165px; }
 .person-avatar-wrap { position: relative; width: 110px; height: 110px; }
 .person-avatar {
     width: 110px; height: 110px;

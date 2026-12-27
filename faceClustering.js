@@ -300,7 +300,7 @@ function getMedianTime(entries) {
     return times[times.length >> 1];
 }
 
-async function clusterUnassigned() {
+async function clusterUnassigned({ flush = true } = {}) {
     const photoTimes = photoTimestampMap();
     const tVal = db.config.clusterThreshold !== undefined ? parseFloat(db.config.clusterThreshold) : 0.44;
     const simThreshold = thresholdToCosineSim(tVal);
@@ -349,6 +349,7 @@ async function clusterUnassigned() {
     }
 
     let assignedCount = 0;
+    let markedLowQuality = 0;
     let newClusterCounter = 0;
 
     // --- A) Caras nuevas 512-d (ONNX EdgeFace-XS): 2-etapas ---
@@ -436,9 +437,7 @@ async function clusterUnassigned() {
                         if (mcFirstName) e.face.name = mcFirstName;
                         assignedCount++;
                     }
-                    if (mcFirstName && !db.clusters.find(c => c.id === newId)) {
-                        db.clusters.push({ id: newId, name: mcFirstName });
-                    }
+                    if (mcFirstName) db.ensureCluster(newId, mcFirstName);
                 }
 
                 if (mi % 100 === 0) await new Promise(resolve => setImmediate(resolve));
@@ -480,19 +479,18 @@ async function clusterUnassigned() {
                 f.clusterId = newId;
                 if (item.name) {
                     f.name = item.name;
-                    if (!db.clusters.find(c => c.id === newId)) db.clusters.push({ id: newId, name: item.name });
+                    db.ensureCluster(newId, item.name);
                 }
                 activeClusterIds.add(newId);
                 assignedCount++;
             } else {
                 f.lowQuality = true;
+                markedLowQuality++;
             }
 
             if (i % 200 === 0) await new Promise(resolve => setImmediate(resolve));
         }
 
-        // Respetar cannotLink implícito: solo se aplica al buscar merges/sugerencias porque aquí
-        // nunca fusionamos dos clusters ya existentes.
         void cannotLinkSet;
     }
 
@@ -543,22 +541,33 @@ async function clusterUnassigned() {
                 face.clusterId = newId;
                 activeClusterIds.add(newId);
                 assignedCount++;
-                if (faceName && !db.clusters.find(c => c.id === newId)) db.clusters.push({ id: newId, name: faceName });
+                if (faceName) db.ensureCluster(newId, faceName);
             }
 
             if (i % 250 === 0) await new Promise(resolve => setImmediate(resolve));
         }
     }
 
-    await db.saveAll();
+    if (assignedCount > 0 || markedLowQuality > 0) db.bumpFacesRevision();
+    if (flush) await db.saveAll();
+    else db.saveDeferred();
 
     return { success: true, totalClusters: activeClusterIds.size, assignedCount };
 }
 
+let peopleCacheRev = -1;
+let peopleCacheList = [];
+let suggestionsCacheRev = -1;
+let suggestionsCacheLimit = -1;
+let suggestionsCacheList = [];
+
 function getOrderedPeople() {
+    const rev = db.getFacesRevision();
+    if (rev === peopleCacheRev) return peopleCacheList;
+
     const groups = {};
     const coverScores = {};
-    const stats = {}; // clusterId -> { dim, sum: Float64Array, count }
+    const stats = {};
     const photoSets = {};
 
     for (const f of db.faces) {
@@ -607,6 +616,7 @@ function getOrderedPeople() {
 
     const list = Object.values(groups);
     const MAX_FOR_SIMILARITY = 2500;
+    let result;
 
     if (list.length >= 3 && list.length <= MAX_FOR_SIMILARITY) {
         const grp512 = [];
@@ -662,13 +672,22 @@ function getOrderedPeople() {
         const ordered512 = orderChain(grp512, true);
         const ordered128 = orderChain(grp128, false);
         noCentroid.sort((a, b) => b.facesCount - a.facesCount);
-        return [...ordered512, ...ordered128, ...noCentroid];
+        result = [...ordered512, ...ordered128, ...noCentroid];
+    } else {
+        result = list.sort((a, b) => b.facesCount - a.facesCount);
     }
 
-    return list.sort((a, b) => b.facesCount - a.facesCount);
+    peopleCacheRev = rev;
+    peopleCacheList = result;
+    return result;
 }
 
 function getMergeSuggestions(limit = 8) {
+    const rev = db.getFacesRevision();
+    if (rev === suggestionsCacheRev && limit === suggestionsCacheLimit) {
+        return suggestionsCacheList;
+    }
+
     const tVal = db.config.clusterThreshold !== undefined ? parseFloat(db.config.clusterThreshold) : 0.44;
     const simThreshold = thresholdToCosineSim(tVal);
     const suggestSimMin = Math.max(0.32, simThreshold - 0.12);
@@ -832,6 +851,9 @@ function getMergeSuggestions(limit = 8) {
         if (suggestions.length >= limit) break;
     }
 
+    suggestionsCacheRev = rev;
+    suggestionsCacheLimit = limit;
+    suggestionsCacheList = suggestions;
     return suggestions;
 }
 

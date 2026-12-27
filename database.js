@@ -60,16 +60,28 @@ let photosById = new Map();
 let photosByPath = new Map();
 let facesByPhotoId = new Map();
 let facesById = new Map();
+let clusterNameById = new Map();
+let photosRev = 1;
+let facesRev = 1;
+
+function bumpPhotosRev() { photosRev++; }
+function bumpFacesRev() { facesRev++; }
 
 function rebuildIndices() {
     photosById = new Map(db.photos.map(p => [p.id, p]));
     photosByPath = new Map(db.photos.map(p => [p.path, p]));
     facesByPhotoId = new Map();
     facesById = new Map(db.faces.map(f => [f.id, f]));
+    clusterNameById = new Map();
+    for (const c of db.clusters) {
+        if (c && c.id) clusterNameById.set(c.id, c.name || null);
+    }
     for (const f of db.faces) {
         if (!facesByPhotoId.has(f.photoId)) facesByPhotoId.set(f.photoId, []);
         facesByPhotoId.get(f.photoId).push(f);
     }
+    photosRev++;
+    facesRev++;
 }
 
 function indexAddPhoto(p) {
@@ -197,7 +209,7 @@ let writeQueued = false;
 let lastSaveTime = 0;
 let throttleTimer = null;
 let pendingWaiters = [];
-const THROTTLE_MS = 2000;
+const THROTTLE_MS = 12000;
 
 async function renameWithRetry(tmpPath, destPath, retries = 4) {
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -289,11 +301,15 @@ module.exports = {
     get albums() { return db.albums; },
     get cannotLink() { return db.cannotLink; },
 
+    getPhotosRevision() { return photosRev; },
+    getFacesRevision() { return facesRev; },
+    bumpFacesRevision() { bumpFacesRev(); },
+
     saveConfig(patch) {
         if (Array.isArray(patch.folders)) db.config.folders = patch.folders;
         if (patch.clusterThreshold !== undefined) {
             const v = parseFloat(patch.clusterThreshold);
-            if (!Number.isNaN(v)) db.config.clusterThreshold = Math.max(0.2, Math.min(0.8, v));
+            if (!Number.isNaN(v)) { db.config.clusterThreshold = Math.max(0.2, Math.min(0.8, v)); bumpFacesRev(); }
         }
         if (patch.faceRecognitionEnabled !== undefined) db.config.faceRecognitionEnabled = !!patch.faceRecognitionEnabled;
         if (patch.faceScanMode !== undefined && VALID_SCAN_MODES.has(patch.faceScanMode)) {
@@ -323,6 +339,8 @@ module.exports = {
         if (!existing) {
             db.photos.push(photo);
             indexAddPhoto(photo);
+            bumpPhotosRev();
+            bumpFacesRev();
             save();
             return true;
         } else {
@@ -332,6 +350,7 @@ module.exports = {
                 trashedAt: existing.trashedAt,
                 originalPath: existing.originalPath
             });
+            bumpPhotosRev();
             save();
             return false;
         }
@@ -353,6 +372,8 @@ module.exports = {
         });
         indexRemovePhoto(p);
         facesByPhotoId.delete(p.id);
+        bumpPhotosRev();
+        bumpFacesRev();
         return Promise.all([save(true), embeddingsStore.save(true)]);
     },
 
@@ -380,6 +401,8 @@ module.exports = {
             a.photoIds = a.photoIds.filter(id => !idSet.has(id));
             if (a.coverPhotoId && idSet.has(a.coverPhotoId)) a.coverPhotoId = a.photoIds[0] || null;
         });
+        bumpPhotosRev();
+        bumpFacesRev();
         return Promise.all([save(true), embeddingsStore.save(true)]);
     },
 
@@ -389,6 +412,7 @@ module.exports = {
             const p = photosById.get(id);
             if (p) { p.favorite = favorite; count++; }
         });
+        if (count > 0) bumpPhotosRev();
         save(true);
         return count;
     },
@@ -397,6 +421,7 @@ module.exports = {
         const p = photosById.get(id);
         if (!p) return false;
         p.dateTaken = dateTaken;
+        bumpPhotosRev();
         save(true);
         return true;
     },
@@ -407,6 +432,7 @@ module.exports = {
             const p = photosById.get(id);
             if (p) { p.dateTaken = dateTaken; count++; }
         });
+        if (count > 0) bumpPhotosRev();
         save(true);
         return count;
     },
@@ -422,6 +448,8 @@ module.exports = {
             p.trashedAt = new Date().toISOString();
             photosByPath.set(p.path, p);
         });
+        bumpPhotosRev();
+        bumpFacesRev();
         return save(true);
     },
 
@@ -436,6 +464,8 @@ module.exports = {
             p.trashedAt = null;
             photosByPath.set(p.path, p);
         });
+        bumpPhotosRev();
+        bumpFacesRev();
         return save(true);
     },
 
@@ -458,6 +488,8 @@ module.exports = {
             a.photoIds = a.photoIds.filter(id => !idSet.has(id));
             if (a.coverPhotoId && idSet.has(a.coverPhotoId)) a.coverPhotoId = a.photoIds[0] || null;
         });
+        bumpPhotosRev();
+        bumpFacesRev();
         return Promise.all([save(true), embeddingsStore.save(true)]);
     },
 
@@ -495,6 +527,7 @@ module.exports = {
             }
             db.faces.push(record);
             indexAddFace(record);
+            bumpFacesRev();
             save();
             return true;
         }
@@ -516,11 +549,13 @@ module.exports = {
 
     clearFacesForPhoto(photoId) {
         const old = facesByPhotoId.get(photoId) || [];
+        if (old.length === 0) return;
         const oldIds = old.map(f => f.id);
         old.forEach(f => facesById.delete(f.id));
         embeddingsStore.deleteMany(oldIds);
         db.faces = db.faces.filter(f => f.photoId !== photoId);
         facesByPhotoId.delete(photoId);
+        bumpFacesRev();
         embeddingsStore.save();
         save();
     },
@@ -562,29 +597,41 @@ module.exports = {
             p.faceRescanPreserveNames = !!preserveNames;
             marked++;
         }
+        if (marked > 0) bumpFacesRev();
         return save(true).then(() => marked);
     },
 
-    getLegacyFacesCount() {
-        let count = 0;
+    getFaceStatusCounts() {
+        let totalEligible = 0;
+        let scannedCount = 0;
+        let legacyCount = 0;
+        let legacyQueuedCount = 0;
         for (const p of db.photos) {
             if (p.trashedAt || p.isVideo) continue;
-            if (!p.facesScanned || p.faceUpgradeSkipped) continue;
-            const faces = facesByPhotoId.get(p.id) || [];
-            if (faces.some(f => f.modelVersion !== 'onnx_v2' && f.dim !== 512)) count++;
+            totalEligible++;
+            if (p.facesScanned) scannedCount++;
+            const faces = facesByPhotoId.get(p.id);
+            if (!faces || faces.length === 0) continue;
+            const hasLegacy = faces.some(f => f.modelVersion !== 'onnx_v2' && f.dim !== 512);
+            if (!hasLegacy) continue;
+            if (!p.facesScanned) legacyQueuedCount++;
+            else if (!p.faceUpgradeSkipped) legacyCount++;
         }
-        return count;
+        return {
+            totalEligible,
+            scannedCount,
+            unscannedCount: totalEligible - scannedCount,
+            legacyCount,
+            legacyQueuedCount
+        };
+    },
+
+    getLegacyFacesCount() {
+        return this.getFaceStatusCounts().legacyCount;
     },
 
     getLegacyQueuedCount() {
-        let count = 0;
-        for (const p of db.photos) {
-            if (p.trashedAt || p.isVideo) continue;
-            if (p.facesScanned) continue;
-            const faces = facesByPhotoId.get(p.id) || [];
-            if (faces.some(f => f.modelVersion !== 'onnx_v2' && f.dim !== 512)) count++;
-        }
-        return count;
+        return this.getFaceStatusCounts().legacyQueuedCount;
     },
 
     updatePhotoDimensions(photoId, width, height) {
@@ -616,8 +663,16 @@ module.exports = {
         const face = facesById.get(faceId);
         if (face) {
             face.clusterId = clusterId;
+            bumpFacesRev();
             save();
         }
+    },
+
+    ensureCluster(clusterId, name) {
+        if (!clusterId || !name || name === 'Sin nombre') return;
+        if (clusterNameById.has(clusterId)) return;
+        db.clusters.push({ id: clusterId, name });
+        clusterNameById.set(clusterId, name);
     },
 
     updateClusterName(clusterId, name) {
@@ -628,12 +683,14 @@ module.exports = {
         } else {
             cluster.name = name;
         }
+        clusterNameById.set(clusterId, name);
 
         db.faces.forEach(f => {
             if (f.clusterId === clusterId) {
                 f.name = name;
             }
         });
+        bumpFacesRev();
         return save(true);
     },
 
@@ -644,6 +701,7 @@ module.exports = {
         const exists = db.cannotLink.some(pair => Array.isArray(pair) && pair[0] === a && pair[1] === b);
         if (exists) return Promise.resolve(false);
         db.cannotLink.push([a, b]);
+        bumpFacesRev();
         return save(true).then(() => true);
     },
 
@@ -692,9 +750,11 @@ module.exports = {
             const stillHasFaces = db.faces.some(f => f.clusterId === oldId);
             if (!stillHasFaces) {
                 db.clusters = db.clusters.filter(c => c.id !== oldId);
+                clusterNameById.delete(oldId);
             }
         }
 
+        bumpFacesRev();
         return save(true).then(() => ({ removed: moved.length, newClusterId }));
     },
 
@@ -714,8 +774,10 @@ module.exports = {
         });
 
         db.clusters = db.clusters.filter(c => !idSet.has(c.id));
+        for (const oldId of idSet) clusterNameById.delete(oldId);
         if (cleanName) {
             db.clusters.push({ id: targetClusterId, name: cleanName });
+            clusterNameById.set(targetClusterId, cleanName);
         }
 
         // Remapear cannotLink para que los pares apuntando a clusters fusionados sigan válidos
@@ -736,12 +798,12 @@ module.exports = {
         }
         db.cannotLink = remapped;
 
+        bumpFacesRev();
         return save(true);
     },
 
     getClusterName(clusterId) {
-        const cluster = db.clusters.find(c => c.id === clusterId);
-        return cluster ? cluster.name : null;
+        return clusterNameById.get(clusterId) || null;
     },
 
     // --- Álbumes ---
@@ -809,6 +871,10 @@ module.exports = {
         album.coverPhotoId = photoId;
         save(true);
         return album;
+    },
+
+    saveDeferred() {
+        return save(false);
     },
 
     saveAll() {

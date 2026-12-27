@@ -3,6 +3,7 @@
 //   Header (16 bytes): magic 'LPEM' (4B) | version uint32LE (1) | count uint32LE | reserved uint32LE (0)
 //   Por registro:      idLen uint16LE | idUtf8 (idLen bytes) | dim uint16LE | Float32LE[dim]
 
+const os = require('os');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
@@ -12,6 +13,7 @@ const TMP_PATH = `${EMBEDDINGS_PATH}.tmp`;
 const MAGIC = 'LPEM';
 const FORMAT_VERSION = 1;
 const HEADER_SIZE = 16;
+const IS_LE = os.endianness() === 'LE';
 
 let store = new Map(); // faceId -> Float32Array
 let dirty = false;
@@ -21,7 +23,7 @@ let writeQueued = false;
 let lastSaveTime = 0;
 let throttleTimer = null;
 let pendingWaiters = [];
-const THROTTLE_MS = 2500;
+const THROTTLE_MS = 25000;
 
 async function renameWithRetry(tmpPath, destPath, retries = 4) {
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -65,9 +67,14 @@ function serializeBuffer() {
         offset += idBuf.length;
         buf.writeUInt16LE(dim, offset);
         offset += 2;
-        for (let k = 0; k < dim; k++) {
-            buf.writeFloatLE(vec[k], offset);
-            offset += 4;
+        if (IS_LE && vec instanceof Float32Array) {
+            Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength).copy(buf, offset);
+            offset += vec.byteLength;
+        } else {
+            for (let k = 0; k < dim; k++) {
+                buf.writeFloatLE(vec[k], offset);
+                offset += 4;
+            }
         }
     }
     return buf;
@@ -97,10 +104,14 @@ function parseBuffer(buf) {
         const byteLen = dim * 4;
         if (offset + byteLen > buf.length) break;
         const vec = new Float32Array(dim);
-        for (let k = 0; k < dim; k++) {
-            vec[k] = buf.readFloatLE(offset);
-            offset += 4;
+        if (IS_LE) {
+            buf.copy(Buffer.from(vec.buffer), 0, offset, offset + byteLen);
+        } else {
+            for (let k = 0; k < dim; k++) {
+                vec[k] = buf.readFloatLE(offset + k * 4);
+            }
         }
+        offset += byteLen;
         map.set(id, vec);
     }
     return map;

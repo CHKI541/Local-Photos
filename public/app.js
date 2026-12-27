@@ -103,6 +103,20 @@ function computeDaysLeft(trashedAt, retentionDays) {
 
 // ============================== Construcción de un item de foto/video ==============================
 
+const photoListIdxMaps = new WeakMap();
+
+function getPhotoIndexInList(list, id) {
+    if (!Array.isArray(list) || list.length === 0) return 0;
+    let map = photoListIdxMaps.get(list);
+    if (!map) {
+        map = new Map();
+        for (let i = 0; i < list.length; i++) map.set(list[i].id, i);
+        photoListIdxMaps.set(list, map);
+    }
+    const idx = map.get(id);
+    return idx === undefined ? 0 : idx;
+}
+
 function createPhotoItemElement(photo, options) {
     options = options || {};
     const div = document.createElement('div');
@@ -118,6 +132,7 @@ function createPhotoItemElement(photo, options) {
     img.alt = photo.filename || '';
     img.src = `/api/thumbnail?id=${photo.id}`;
     img.addEventListener('error', () => {
+        if (img.dataset.detached) return;
         img.style.display = 'none';
         if (!div.querySelector('.video-no-thumb-icon')) {
             const icon = document.createElement('div');
@@ -165,9 +180,9 @@ function createPhotoItemElement(photo, options) {
             return;
         }
         const list = options.photoListRef || currentGridPhotos;
-        const idx = list.findIndex(p => p.id === photo.id);
+        const idx = getPhotoIndexInList(list, photo.id);
         if (typeof window.openLightboxAt === 'function') {
-            window.openLightboxAt(list, idx < 0 ? 0 : idx, options);
+            window.openLightboxAt(list, idx, options);
         }
     });
 
@@ -185,30 +200,54 @@ function getGroupObserver() {
         entries.forEach(entry => {
             if (entry.isIntersecting) {
                 hydrateGroup(entry.target);
+            } else {
+                dehydrateGroup(entry.target);
             }
         });
-    }, { root: root || null, rootMargin: '1200px 0px 1200px 0px' });
+    }, { root: root || null, rootMargin: '1800px 0px 1800px 0px' });
     return groupObserver;
 }
 
 function hydrateGroup(wrapper) {
     if (!wrapper || wrapper.dataset.hydrated === '1') return;
-    wrapper.dataset.hydrated = '1';
     const placeholder = wrapper.querySelector('.timeline-group-placeholder');
     if (!placeholder) return;
+    wrapper.dataset.hydrated = '1';
     const grid = document.createElement('div');
     grid.className = 'photos-grid';
     const photos = wrapper._photos || [];
     const options = wrapper._options || {};
-    photos.forEach(photo => grid.appendChild(createPhotoItemElement(photo, options)));
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < photos.length; i++) {
+        frag.appendChild(createPhotoItemElement(photos[i], options));
+    }
+    grid.appendChild(frag);
     placeholder.replaceWith(grid);
-    getGroupObserver().unobserve(wrapper);
+}
+
+function dehydrateGroup(wrapper) {
+    if (!wrapper || wrapper.dataset.hydrated !== '1') return;
+    const grid = wrapper.querySelector('.photos-grid');
+    if (!grid) return;
+    // Al cambiar de pestaña la página pasa a display:none y IntersectionObserver dispara
+    // !isIntersecting con offsetHeight === 0; nunca colapsar grupos ocultos a 0px.
+    const h = grid.offsetHeight;
+    if (h <= 0) return;
+    grid.querySelectorAll('img').forEach(img => {
+        img.dataset.detached = '1';
+        img.removeAttribute('src');
+    });
+    const placeholder = document.createElement('div');
+    placeholder.className = 'timeline-group-placeholder';
+    placeholder.style.height = h + 'px';
+    grid.replaceWith(placeholder);
+    wrapper.dataset.hydrated = '0';
 }
 
 // Renderiza una cuadrícula de fotos, agrupada por fecha (o en un solo grupo si
 // options.grouped === false). Usado por Timeline, Favoritos, Videos, Álbum,
 // Persona, Búsqueda, Carpetas y Papelera: todas comparten el mismo motor de
-// virtualización para que ninguna vista se vuelva lenta con bibliotecas grandes.
+// virtualización bidireccional para que ninguna vista se vuelva lenta con bibliotecas grandes.
 function renderGroupedGrid(container, photos, options) {
     options = options || {};
     clearSelection();
@@ -241,6 +280,7 @@ function renderGroupedGrid(container, photos, options) {
     const observer = getGroupObserver();
 
     const wrappers = [];
+    const frag = document.createDocumentFragment();
     groups.forEach(group => {
         const wrapper = document.createElement('div');
         wrapper.className = 'timeline-group';
@@ -262,15 +302,16 @@ function renderGroupedGrid(container, photos, options) {
         placeholder.style.height = estimateGroupHeight(group.photos, containerWidth) + 'px';
         wrapper.appendChild(placeholder);
 
-        container.appendChild(wrapper);
+        frag.appendChild(wrapper);
         wrappers.push(wrapper);
     });
+    container.appendChild(frag);
 
     // Los primeros grupos (el primer pantallazo) se hidratan de inmediato para que
-    // aparezcan al instante; el resto se hidrata bajo demanda al acercarse al
-    // viewport gracias al IntersectionObserver.
+    // aparezcan al instante; todos los wrappers se observan para hidratar al acercarse
+    // y deshidratar cuando quedan muy lejos del viewport (scroll fluido en 40k+ fotos).
     wrappers.slice(0, 2).forEach(hydrateGroup);
-    wrappers.slice(2).forEach(w => observer.observe(w));
+    wrappers.forEach(w => observer.observe(w));
 
     if (typeof options.afterRender === 'function') options.afterRender(wrappers);
 }
@@ -474,7 +515,7 @@ async function loadTimeline() {
         activeGridContainerEl = container;
         const observer = getGroupObserver();
         observer.disconnect();
-        container.querySelectorAll('.timeline-group[data-hydrated="0"]').forEach(w => observer.observe(w));
+        container.querySelectorAll('.timeline-group').forEach(w => observer.observe(w));
         return;
     }
 
@@ -650,19 +691,43 @@ function yearNavPositionFromClientY(clientY) {
     const y = Math.max(0, Math.min(yearNavState.navHeight, clientY - rect.top));
 
     // La fecha del tooltip se elige por el checkpoint cuya posición EN LA BARRA está
-    // más cerca del cursor (no por distancia de scroll). Los grupos de la última
-    // pantalla tienen top > maxScroll y no se pueden llevar hasta arriba; comparando en
-    // el espacio de la barra (con navY recortado a [0,navHeight]) el extremo inferior
-    // siempre cae en el último grupo (el más viejo), en vez de mostrar una fecha algo
-    // más nueva. Así el tooltip coincide con lo que se ve en la barra.
-    let closest = yearNavState.checkpoints[0];
-    let minDist = Infinity;
-    for (const cp of yearNavState.checkpoints) {
-        const cpNavY = Math.min(yearNavState.navHeight, (cp.top / yearNavState.maxScroll) * yearNavState.navHeight);
-        const d = Math.abs(cpNavY - y);
-        if (d < minDist) { minDist = d; closest = cp; }
+    // más cerca del cursor (no por distancia de scroll). Como checkpoints está ordenado
+    // por top ascendente, cpNavY es monótono no decreciente → búsqueda binaria O(log n).
+    const cps = yearNavState.checkpoints;
+    const navH = yearNavState.navHeight;
+    const maxS = yearNavState.maxScroll;
+    const cpNavYAt = (idx) => Math.min(navH, (cps[idx].top / maxS) * navH);
+
+    let lo = 0;
+    let hi = cps.length - 1;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cpNavYAt(mid) < y) lo = mid + 1;
+        else hi = mid;
     }
+    let closestIdx = lo;
+    if (lo > 0) {
+        const dPrev = Math.abs(cpNavYAt(lo - 1) - y);
+        const dCurr = Math.abs(cpNavYAt(lo) - y);
+        if (dPrev <= dCurr) closestIdx = lo - 1;
+    }
+    const closest = cps[closestIdx];
     return { y, checkpoint: closest, date: closest.date };
+}
+
+let pendingYearNavClientY = 0;
+let pendingYearNavScroll = false;
+
+function scheduleYearNavScrubber(clientY, shouldScroll) {
+    pendingYearNavClientY = clientY;
+    pendingYearNavScroll = pendingYearNavScroll || shouldScroll;
+    if (yearNavHoverRaf !== null) return;
+    yearNavHoverRaf = requestAnimationFrame(() => {
+        yearNavHoverRaf = null;
+        const doScroll = pendingYearNavScroll;
+        pendingYearNavScroll = false;
+        updateYearNavScrubber(pendingYearNavClientY, doScroll);
+    });
 }
 
 function updateYearNavScrubber(clientY, shouldScroll) {
@@ -674,9 +739,7 @@ function updateYearNavScrubber(clientY, shouldScroll) {
         ? formatHebrewMonthYear(date) : formatMonthYear(date);
     // Se salta a la posición REAL, VIVA del grupo elegido (el mismo cuyo mes muestra el
     // tooltip), no a un pixel proporcional calculado con alturas que quedaron viejas. Así el
-    // mes al que se llega es SIEMPRE el que anuncia el tooltip. (Antes: el tooltip miraba un
-    // mapeo y el scroll otro, y al hidratarse los grupos ambos se desfasaban → "aprieto en un
-    // mes y aparece otro".)
+    // mes al que se llega es SIEMPRE el que anuncia el tooltip.
     if (shouldScroll && checkpoint && checkpoint.el) {
         const vp = yearNavState.pageViewport;
         const vpTop = vp.getBoundingClientRect().top;
@@ -691,7 +754,7 @@ function wireYearNavInteraction() {
     navContainer.addEventListener('mousemove', (e) => {
         if (!yearNavState || yearNavDragging) return;
         navContainer.classList.add('hovering');
-        updateYearNavScrubber(e.clientY, false);
+        scheduleYearNavScrubber(e.clientY, false);
     });
     navContainer.addEventListener('mouseleave', () => {
         if (!yearNavDragging) navContainer.classList.remove('hovering');
@@ -711,7 +774,7 @@ function wireYearNavInteraction() {
     }, { passive: true });
     navContainer.addEventListener('touchmove', (e) => {
         if (!yearNavDragging || !e.touches[0]) return;
-        updateYearNavScrubber(e.touches[0].clientY, true);
+        scheduleYearNavScrubber(e.touches[0].clientY, true);
     }, { passive: true });
     navContainer.addEventListener('touchend', () => {
         yearNavDragging = false;
@@ -722,7 +785,7 @@ function wireYearNavInteraction() {
     // el cursor casi siempre se sale de esta franja tan angosta.
     window.addEventListener('mousemove', (e) => {
         if (!yearNavDragging) return;
-        updateYearNavScrubber(e.clientY, true);
+        scheduleYearNavScrubber(e.clientY, true);
     });
     window.addEventListener('mouseup', () => {
         if (!yearNavDragging) return;
@@ -866,19 +929,11 @@ async function loadAlbums() {
     }
 
     try {
-        const photos = await API.get('/api/photos');
+        const folders = await API.get('/api/folders-summary');
         if (reqToken !== navRequestToken) return;
-        const folderMap = new Map();
-        photos.forEach(p => {
-            const sepIdx = Math.max(p.path.lastIndexOf('/'), p.path.lastIndexOf('\\'));
-            const folder = sepIdx > 0 ? p.path.substring(0, sepIdx) : (sepIdx === 0 ? '/' : p.path);
-            if (!folderMap.has(folder)) folderMap.set(folder, { path: folder, count: 0, cover: p });
-            folderMap.get(folder).count++;
-        });
-        const folders = Array.from(folderMap.values()).sort((a, b) => b.count - a.count);
         folderGrid.innerHTML = folders.map(f => `
             <div class="album-card" data-folder="${escapeHtml(f.path)}">
-                <div class="album-cover single-cover"><img src="/api/thumbnail?id=${escapeHtml(f.cover.id)}" loading="lazy" alt=""></div>
+                <div class="album-cover single-cover"><img src="/api/thumbnail?id=${escapeHtml(f.coverId)}" loading="lazy" decoding="async" alt=""></div>
                 <div class="album-card-title">${escapeHtml(f.path.split(/[\\/]/).filter(Boolean).pop() || f.path)}</div>
                 <div class="album-card-subtitle">${escapeHtml(tn('item_count', f.count))}</div>
             </div>`).join('');
@@ -1386,7 +1441,7 @@ async function loadPeople() {
         grid.innerHTML = people.map(p => `
             <div class="person-card" data-cluster-id="${escapeHtml(p.id)}">
                 <div class="person-avatar-wrap">
-                    <img class="person-avatar" src="/api/face-image/${escapeHtml(p.coverFace.id)}" loading="lazy" alt="${escapeHtml(p.name)}">
+                    <img class="person-avatar" src="/api/face-image/${escapeHtml(p.coverFace.id)}" loading="lazy" decoding="async" alt="${escapeHtml(p.name)}">
                     <div class="person-select-check"><i class="fa-solid fa-check"></i></div>
                 </div>
                 <div class="person-name">${escapeHtml(p.name === 'Sin nombre' ? t('unnamed_person') : p.name)}</div>
@@ -1520,12 +1575,8 @@ async function loadPlaces() {
     }
 
     try {
-        const photos = await API.get('/api/photos');
+        const withGps = await API.get('/api/photos?hasGps=1');
         if (reqToken !== navRequestToken) return;
-        const withGps = photos.filter(p =>
-            typeof p.latitude === 'number' && typeof p.longitude === 'number' &&
-            (p.latitude !== 0 || p.longitude !== 0)
-        );
 
         if (placesMapInstance._photoMarkers) {
             placesMapInstance._photoMarkers.forEach(m => placesMapInstance.removeLayer(m));
@@ -1941,6 +1992,9 @@ async function pollScanStatus() {
 
     updateFacesIndicator();
     updateRescanButton();
+    if (window.scanStatus.scanning && scanStatusPollTick) {
+        scheduleNextScanPoll(2500);
+    }
 }
 
 async function updateFacesIndicator() {
@@ -1981,15 +2035,37 @@ async function updateFacesIndicator() {
     }
 }
 
+let scanStatusPollTimer = null;
+let scanStatusPollTick = null;
+let scanStatusVisibilityWired = false;
+
+function scheduleNextScanPoll(delayMs) {
+    if (!scanStatusPollTick) return;
+    if (scanStatusPollTimer) clearTimeout(scanStatusPollTimer);
+    scanStatusPollTimer = setTimeout(scanStatusPollTick, delayMs);
+}
+
 function startScanStatusPolling() {
-    setInterval(async () => {
+    scanStatusPollTick = async () => {
+        scanStatusPollTimer = null;
         const wasScanning = window.scanStatus.scanning;
         await pollScanStatus();
         if (wasScanning && !window.scanStatus.scanning) {
             // el escaneo acababa de terminar: refrescamos la vista activa para mostrar lo nuevo
             refreshActiveView();
         }
-    }, 2500);
+        const delay = document.hidden ? 20000 : (window.scanStatus.scanning ? 2500 : 10000);
+        scheduleNextScanPoll(delay);
+    };
+    scheduleNextScanPoll(window.scanStatus.scanning ? 2500 : 10000);
+    if (!scanStatusVisibilityWired) {
+        scanStatusVisibilityWired = true;
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && scanStatusPollTimer) {
+                scheduleNextScanPoll(250);
+            }
+        });
+    }
 }
 
 // Botón de reescaneo manual del header. Sirve sobre todo cuando "Escanear al abrir"

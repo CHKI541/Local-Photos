@@ -4,10 +4,11 @@ const fs = require('fs');
 const https = require('https');
 const sharp = require('sharp');
 sharp.cache(false); // evita bloqueos EBUSY/EPERM en Windows y reduce uso de RAM
+sharp.concurrency(2); // evita que ráfagas de miniaturas saturen todos los núcleos de CPU
 const archiver = require('archiver');
 const { spawn, execFile } = require('child_process');
 
-let APP_VERSION = '2.4.1';
+let APP_VERSION = '2.4.2';
 try {
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (pkg && pkg.version) APP_VERSION = pkg.version;
@@ -219,16 +220,62 @@ app.post('/api/scan/start', (req, res) => {
 
 // ============================== Fotos ==============================
 
-app.get('/api/photos', (req, res) => {
-    const { folder, personId, search, view, albumId } = req.query;
-    let list = db.photos;
+let activeSortedCacheRev = -1;
+let activeSortedCacheList = [];
+let foldersSummaryCacheRev = -1;
+let foldersSummaryCacheList = [];
 
-    if (view === 'trash') {
-        list = list.filter(p => p.trashedAt);
-    } else {
-        list = list.filter(p => !p.trashedAt);
+function getActivePhotosSorted() {
+    const rev = db.getPhotosRevision();
+    if (rev !== activeSortedCacheRev) {
+        activeSortedCacheList = db.photos
+            .filter(p => !p.trashedAt)
+            .map(p => ({ p, t: new Date(p.dateTaken).getTime() || 0 }))
+            .sort((a, b) => b.t - a.t)
+            .map(x => x.p);
+        activeSortedCacheRev = rev;
+    }
+    return activeSortedCacheList;
+}
+
+app.get('/api/folders-summary', (req, res) => {
+    const rev = db.getPhotosRevision();
+    if (rev !== foldersSummaryCacheRev) {
+        const sorted = getActivePhotosSorted();
+        const folderMap = new Map();
+        for (let i = 0; i < sorted.length; i++) {
+            const p = sorted[i];
+            const sepIdx = Math.max(p.path.lastIndexOf('/'), p.path.lastIndexOf('\\'));
+            const folder = sepIdx > 0 ? p.path.substring(0, sepIdx) : (sepIdx === 0 ? '/' : p.path);
+            let entry = folderMap.get(folder);
+            if (!entry) {
+                entry = { path: folder, count: 0, coverId: p.id };
+                folderMap.set(folder, entry);
+            }
+            entry.count++;
+        }
+        foldersSummaryCacheList = Array.from(folderMap.values()).sort((a, b) => b.count - a.count);
+        foldersSummaryCacheRev = rev;
+    }
+    res.json(foldersSummaryCacheList);
+});
+
+app.get('/api/photos', (req, res) => {
+    const { folder, personId, search, view, albumId, hasGps } = req.query;
+    const isTrash = view === 'trash';
+    let list = isTrash ? db.photos.filter(p => p.trashedAt) : getActivePhotosSorted();
+    const alreadySortedActive = !isTrash;
+
+    if (!isTrash) {
         if (view === 'favorites') list = list.filter(p => p.favorite);
         else if (view === 'videos') list = list.filter(p => p.isVideo);
+    }
+
+    if (hasGps === '1' || hasGps === 'true') {
+        list = list.filter(p =>
+            typeof p.latitude === 'number' && typeof p.longitude === 'number' &&
+            (p.latitude !== 0 || p.longitude !== 0)
+        );
     }
 
     if (albumId) {
@@ -256,15 +303,15 @@ app.get('/api/photos', (req, res) => {
         list = list.filter(p => p.filename.toLowerCase().includes(q) || p.path.toLowerCase().includes(q) || byPerson.has(p.id));
     }
 
-    // Ordenar por fecha (más nuevo primero). Se calcula el timestamp UNA vez por foto en
-    // vez de crear dos objetos Date en cada comparación: con decenas de miles de fotos, el
-    // ordenamiento hace O(n log n) comparaciones, así que parsear la fecha ahí dentro
-    // multiplicaba por ~log n el trabajo. Ahora es O(n) parseos + un sort numérico simple.
+    // Ordenar por fecha (más nuevo primero). Para la vista activa normal se reutiliza el
+    // listado ya ordenado y cacheado por revisión de BD; en papelera se ordena por trashedAt.
     const sortKey = view === 'trash' ? 'trashedAt' : 'dateTaken';
-    list = list
-        .map(p => ({ p, t: new Date(p[sortKey]).getTime() || 0 }))
-        .sort((a, b) => b.t - a.t)
-        .map(x => x.p);
+    if (!alreadySortedActive) {
+        list = list
+            .map(p => ({ p, t: new Date(p[sortKey]).getTime() || 0 }))
+            .sort((a, b) => b.t - a.t)
+            .map(x => x.p);
+    }
 
     res.json(list);
 });
@@ -330,6 +377,36 @@ app.post('/api/photo/:id/open', (req, res) => {
 // ============================== Miniaturas ==============================
 
 const thumbInProgress = new Map();
+const MAX_CONCURRENT_THUMBS = 4;
+let activeThumbTasks = 0;
+const thumbWaitQueue = [];
+
+function runThumbTask(fn) {
+    return new Promise((resolve, reject) => {
+        const execute = () => {
+            activeThumbTasks++;
+            Promise.resolve()
+                .then(fn)
+                .then(resolve, reject)
+                .finally(() => {
+                    activeThumbTasks--;
+                    const next = thumbWaitQueue.shift();
+                    if (next) next();
+                });
+        };
+        if (activeThumbTasks < MAX_CONCURRENT_THUMBS) execute();
+        else thumbWaitQueue.push(execute);
+    });
+}
+
+async function fileExistsAsync(filePath) {
+    try {
+        await fs.promises.access(filePath, fs.constants.R_OK);
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
 
 async function generateThumbnail(photo, size) {
     const cachePath = thumbnailCachePath(photo.id, size);
@@ -429,18 +506,24 @@ app.get('/api/thumbnail', async (req, res) => {
     if (!THUMBNAIL_SIZES.includes(size)) size = 400; // lista blanca: evita tamaños arbitrarios vía query param
 
     const photo = db.getPhotoById(id);
-    if (!photo || !fs.existsSync(photo.path)) return res.status(404).send('Foto no encontrada');
+    if (!photo) return res.status(404).send('Foto no encontrada');
 
     const cachePath = thumbnailCachePath(id, size);
-    if (fs.existsSync(cachePath)) {
-        res.setHeader('Cache-Control', 'public, max-age=31536000');
+    if (await fileExistsAsync(cachePath)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         return streamFile(req, res, cachePath);
     }
 
+    if (!(await fileExistsAsync(photo.path))) {
+        return res.status(404).send('Foto no encontrada');
+    }
+
+    faceEngine.notifyUserActivity(2500);
+
     if (photo.isVideo) {
         const generatedPath = await generateVideoThumbnail(photo, size);
-        if (generatedPath && fs.existsSync(generatedPath)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000');
+        if (generatedPath && await fileExistsAsync(generatedPath)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             return streamFile(req, res, generatedPath);
         }
         return res.status(404).send('Miniatura de video aún no generada');
@@ -449,18 +532,18 @@ app.get('/api/thumbnail', async (req, res) => {
     const key = `${id}_${size}`;
     if (thumbInProgress.has(key)) {
         try { await thumbInProgress.get(key); } catch (e) {}
-        if (fs.existsSync(cachePath)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000');
+        if (await fileExistsAsync(cachePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             return streamFile(req, res, cachePath);
         }
         return streamFile(req, res, photo.path);
     }
 
-    const promise = generateThumbnail(photo, size);
+    const promise = runThumbTask(() => generateThumbnail(photo, size));
     thumbInProgress.set(key, promise);
     try {
         await promise;
-        res.setHeader('Cache-Control', 'public, max-age=31536000');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         streamFile(req, res, cachePath);
     } catch (e) {
         console.error('Error generando miniatura:', photo.filename, e.message);
@@ -695,10 +778,10 @@ app.delete('/api/albums/:id/photos', (req, res) => {
 
 let clusterQueue = Promise.resolve();
 
-function runSerializedClustering() {
+function runSerializedClustering(opts) {
     const resultPromise = clusterQueue.then(
-        () => faceClustering.clusterUnassigned(),
-        () => faceClustering.clusterUnassigned()
+        () => faceClustering.clusterUnassigned(opts),
+        () => faceClustering.clusterUnassigned(opts)
     );
     clusterQueue = resultPromise.catch(() => {});
     return resultPromise;
@@ -897,14 +980,15 @@ const faceThumbInProgress = new Map();
 app.get('/api/face-image/:faceId', async (req, res) => {
     const face = db.getFaceById(req.params.faceId);
     if (!face) return res.status(404).send('Cara no encontrada');
-    const photo = db.getPhotoById(face.photoId);
-    if (!photo || !fs.existsSync(photo.path)) return res.status(404).send('Foto original no encontrada');
 
     const cachePath = faceCachePath(face.id);
-    if (fs.existsSync(cachePath)) {
-        res.setHeader('Cache-Control', 'public, max-age=31536000');
+    if (await fileExistsAsync(cachePath)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         return streamFile(req, res, cachePath);
     }
+
+    const photo = db.getPhotoById(face.photoId);
+    if (!photo || !(await fileExistsAsync(photo.path))) return res.status(404).send('Foto original no encontrada');
 
     const generateCrop = async () => {
         const metadata = await sharp(photo.path, { failOn: 'none' }).metadata();
@@ -944,7 +1028,7 @@ app.get('/api/face-image/:faceId', async (req, res) => {
         if (faceThumbInProgress.has(face.id)) {
             await faceThumbInProgress.get(face.id);
         } else {
-            const p = generateCrop();
+            const p = runThumbTask(generateCrop);
             faceThumbInProgress.set(face.id, p);
             try {
                 await p;
@@ -952,7 +1036,7 @@ app.get('/api/face-image/:faceId', async (req, res) => {
                 faceThumbInProgress.delete(face.id);
             }
         }
-        res.setHeader('Cache-Control', 'public, max-age=31536000');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         streamFile(req, res, cachePath);
     } catch (e) {
         console.error('Error recortando cara:', e.message);
@@ -963,7 +1047,7 @@ app.get('/api/face-image/:faceId', async (req, res) => {
 app.post('/api/faces/cluster', async (req, res) => {
     try {
         // v2.3.3 / v2.4.0: clustering incremental 2-etapas serializado (preserva merges manuales)
-        const result = await runSerializedClustering();
+        const result = await runSerializedClustering({ flush: true });
         res.json(result);
     } catch (e) {
         console.error('Error en clustering de caras:', e.message);

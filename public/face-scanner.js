@@ -169,9 +169,9 @@ async function runOnnxStatusMonitor() {
             }
             wasScanning = nowScanning;
 
-            await sleep(nowScanning ? 2500 : 8000);
+            await sleep(document.hidden ? 15000 : (nowScanning ? 2500 : 8000));
         } catch (e) {
-            await sleep(10000);
+            await sleep(document.hidden ? 15000 : 10000);
         }
     }
 }
