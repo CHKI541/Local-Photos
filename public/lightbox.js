@@ -6,6 +6,7 @@
 
 let lightboxPhotos = [];
 let lightboxIndex = 0;
+let lightboxOptions = {};
 let slideshowActive = false;
 let slideshowTimer = null;
 
@@ -18,8 +19,15 @@ function openLightboxAt(photos, index, options) {
     if (!photos || photos.length === 0) return;
     if (document.activeElement && typeof document.activeElement.blur === 'function') document.activeElement.blur();
 
-    lightboxPhotos = photos;
-    lightboxIndex = Math.max(0, Math.min(index || 0, photos.length - 1));
+    lightboxPhotos = [...photos];
+    lightboxOptions = options || {};
+    lightboxIndex = Math.max(0, Math.min(index || 0, lightboxPhotos.length - 1));
+
+    const hideInTrash = lightboxOptions.trashView ? 'none' : '';
+    ['lightboxFavorite', 'lightboxAddAlbum', 'lightboxTrash', 'btnEditLightboxDate'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.display = hideInTrash;
+    });
 
     document.getElementById('lightbox').style.display = 'flex';
     document.body.style.overflow = 'hidden';
@@ -34,6 +42,7 @@ function closeLightbox() {
     document.getElementById('lightboxInfoPanel').classList.remove('visible');
     document.getElementById('lightboxInfoToggle').classList.remove('active');
     const video = document.getElementById('lightboxVideo');
+    video.onerror = null;
     video.pause();
     video.removeAttribute('src');
     video.load();
@@ -56,21 +65,29 @@ function renderLightboxItem() {
 
     const img = document.getElementById('lightboxImage');
     const video = document.getElementById('lightboxVideo');
+    if (video && !video._faceBusyWired) {
+        video._faceBusyWired = true;
+        video.addEventListener('play', () => {
+            if (typeof window.notifyFaceEngineBusy === 'function') window.notifyFaceEngineBusy(8000);
+        });
+    }
     const zoomWrap = document.getElementById('lightboxZoomWrap');
 
     if (photo.isVideo) {
         img.style.display = 'none';
         zoomWrap.classList.remove('can-zoom');
         video.style.display = 'block';
-        video.src = `/api/photo/${photo.id}`;
-        video.load();
         video.onerror = () => {
             video.style.display = 'none';
             document.getElementById('lightboxVideoFallback').style.display = 'flex';
         };
+        video.src = `/api/photo/${photo.id}`;
+        video.load();
     } else {
+        video.onerror = null;
         video.style.display = 'none';
         video.pause();
+        video.removeAttribute('src');
         img.style.display = 'block';
         zoomWrap.classList.add('can-zoom');
         loadImageProgressive(photo);
@@ -87,6 +104,13 @@ function renderLightboxItem() {
 
 function loadImageProgressive(photo) {
     const img = document.getElementById('lightboxImage');
+    // Los GIF se sirven directo desde /api/photo/:id para preservar la animación
+    if ((photo.filename || '').toLowerCase().endsWith('.gif')) {
+        img.style.opacity = '1';
+        img.src = `/api/photo/${photo.id}`;
+        return;
+    }
+
     img.style.opacity = '0.55';
     img.src = `/api/thumbnail?id=${photo.id}&size=400`;
 
@@ -149,6 +173,9 @@ function updateInfoPanel(photo) {
         document.getElementById('exifDimsRow').style.display = 'flex';
         const durationSuffix = (photo.isVideo && photo.duration) ? ` · ${formatDuration(photo.duration)}` : '';
         document.getElementById('exifDims').textContent = `${photo.width} × ${photo.height}${durationSuffix}`;
+    } else if (photo.isVideo && photo.duration) {
+        document.getElementById('exifDimsRow').style.display = 'flex';
+        document.getElementById('exifDims').textContent = formatDuration(photo.duration);
     } else {
         document.getElementById('exifDimsRow').style.display = 'none';
     }
@@ -177,6 +204,33 @@ async function loadLightboxFaces(photo) {
             span.textContent = (face.name && face.name !== 'Sin nombre') ? face.name : t('unnamed_person');
             chip.appendChild(img);
             chip.appendChild(span);
+            if (face.clusterId) {
+                const detach = document.createElement('button');
+                detach.type = 'button';
+                detach.className = 'lightbox-face-chip-detach';
+                detach.title = t('lightbox_face_remove_title');
+                detach.setAttribute('aria-label', t('lightbox_face_remove_title'));
+                detach.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+                detach.addEventListener('click', async (ev) => {
+                    ev.stopPropagation();
+                    const ok = await confirmDialog({
+                        title: t('person_remove_confirm_title'),
+                        message: t('person_remove_confirm_message'),
+                        confirmLabel: t('person_remove_confirm_button'),
+                        cancelLabel: t('dialog_cancel'),
+                        danger: false
+                    });
+                    if (!ok) return;
+                    try {
+                        await API.post(`/api/faces/${encodeURIComponent(face.id)}/unassign`, {});
+                        Toast.success(t('toast_person_face_removed'));
+                        loadLightboxFaces(photo);
+                    } catch (err) {
+                        Toast.error(t('toast_person_face_remove_error', { error: err.message }));
+                    }
+                });
+                chip.appendChild(detach);
+            }
             chip.addEventListener('click', () => {
                 if (face.clusterId) { closeLightbox(); navigateTo('person-detail', { personId: face.clusterId }); }
             });
@@ -190,21 +244,35 @@ async function loadLightboxFaces(photo) {
 // ============================== Acciones ==============================
 
 async function toggleLightboxFavorite() {
+    if (lightboxOptions.trashView) return;
     const photo = lightboxPhotos[lightboxIndex];
     if (!photo) return;
     const newState = !photo.favorite;
     photo.favorite = newState;
     updateFavoriteIcon(newState);
+    document.querySelectorAll(`.photo-item[data-id="${photo.id}"]`).forEach(el => {
+        el.classList.toggle('is-favorite', newState);
+    });
+    if (typeof window.markTimelineDirty === 'function') window.markTimelineDirty();
     try {
         await API.post('/api/photos/batch', { ids: [photo.id], action: newState ? 'favorite' : 'unfavorite' });
+        if (!newState && document.getElementById('page-simple-grid').classList.contains('active') &&
+            typeof window.getSimpleGridType === 'function' && window.getSimpleGridType() === 'favorites' &&
+            typeof refreshActiveView === 'function') {
+            refreshActiveView();
+        }
     } catch (e) {
         photo.favorite = !newState;
         updateFavoriteIcon(!newState);
+        document.querySelectorAll(`.photo-item[data-id="${photo.id}"]`).forEach(el => {
+            el.classList.toggle('is-favorite', !newState);
+        });
         Toast.error(t('toast_favorite_error', { error: e.message }));
     }
 }
 
 async function trashCurrentFromLightbox() {
+    if (lightboxOptions.trashView) return;
     const photo = lightboxPhotos[lightboxIndex];
     if (!photo) return;
     try {
@@ -224,6 +292,10 @@ async function trashCurrentFromLightbox() {
             closeLightbox();
         } else {
             if (lightboxIndex >= lightboxPhotos.length) lightboxIndex = 0;
+            if (slideshowActive) {
+                slideshowOrder = buildShuffledOrder(lightboxIndex);
+                slideshowPos = 0;
+            }
             renderLightboxItem();
         }
         if (typeof refreshActiveView === 'function') refreshActiveView();
@@ -386,6 +458,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('lightboxOpenWindows').addEventListener('click', openCurrentWithSystemApp);
     document.getElementById('lightboxOpenWindowsFallback').addEventListener('click', openCurrentWithSystemApp);
     document.getElementById('lightboxAddAlbum').addEventListener('click', async () => {
+        if (lightboxOptions.trashView) return;
         const photo = lightboxPhotos[lightboxIndex];
         if (!photo) return;
         await albumPickerDialog([photo.id]);
@@ -395,6 +468,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnEditDate) {
         btnEditDate.addEventListener('click', async (e) => {
             e.stopPropagation();
+            if (lightboxOptions.trashView) return;
             const photo = lightboxPhotos[lightboxIndex];
             if (!photo) return;
             const newDate = await datePickerDialog({
@@ -426,6 +500,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('keydown', (e) => {
         const lb = document.getElementById('lightbox');
         if (!lb || lb.style.display === 'none') return;
+        if (document.querySelector('.confirm-overlay')) return; // no robar teclas a modales abiertos encima
         const activeTag = document.activeElement && document.activeElement.tagName;
         if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || (document.activeElement && document.activeElement.isContentEditable)) return;
 
@@ -436,8 +511,14 @@ document.addEventListener('DOMContentLoaded', () => {
             case 'Escape': closeLightbox(); break;
             case 'ArrowLeft': navigateLightbox(rtl ? 1 : -1); break;
             case 'ArrowRight': navigateLightbox(rtl ? -1 : 1); break;
-            case 'f': case 'F': toggleLightboxFavorite(); break;
-            case 'Delete': case 'Backspace': trashCurrentFromLightbox(); break;
+            case 'f': case 'F':
+                if (lightboxOptions.trashView) return;
+                toggleLightboxFavorite();
+                break;
+            case 'Delete': case 'Backspace':
+                if (lightboxOptions.trashView) return;
+                trashCurrentFromLightbox();
+                break;
             case 'i': case 'I': toggleInfoPanel(); break;
             case '+': case '=': setZoom(zoomLevel + 0.5); break;
             case '-': case '_': setZoom(zoomLevel - 0.5); break;

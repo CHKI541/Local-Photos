@@ -91,11 +91,11 @@ function confirmDialog(opts) {
                     <button class="confirm-btn confirm-ok"></button>
                 </div>
             </div>`;
-        overlay.querySelector('.confirm-title').textContent = title || '¿Estás seguro?';
+        overlay.querySelector('.confirm-title').textContent = title || (window.t ? t('dialog_confirm_default_title') : '¿Estás seguro?');
         overlay.querySelector('.confirm-message').textContent = message || '';
-        overlay.querySelector('.confirm-cancel').textContent = cancelLabel || 'Cancelar';
+        overlay.querySelector('.confirm-cancel').textContent = cancelLabel || (window.t ? t('dialog_cancel') : 'Cancelar');
         const okBtn = overlay.querySelector('.confirm-ok');
-        okBtn.textContent = confirmLabel || 'Confirmar';
+        okBtn.textContent = confirmLabel || (window.t ? t('dialog_confirm') : 'Confirmar');
         if (danger) okBtn.classList.add('confirm-danger');
 
         document.body.appendChild(overlay);
@@ -131,7 +131,7 @@ function promptDialog(opts) {
                 <h3 class="confirm-title"></h3>
                 <input type="text" class="prompt-input" autocomplete="off">
                 <div class="confirm-actions">
-                    <button class="confirm-btn confirm-cancel">Cancelar</button>
+                    <button class="confirm-btn confirm-cancel"></button>
                     <button class="confirm-btn confirm-ok"></button>
                 </div>
             </div>`;
@@ -139,7 +139,8 @@ function promptDialog(opts) {
         const input = overlay.querySelector('.prompt-input');
         input.placeholder = placeholder || '';
         input.value = initialValue || '';
-        overlay.querySelector('.confirm-ok').textContent = confirmLabel || 'Guardar';
+        overlay.querySelector('.confirm-cancel').textContent = window.t ? t('dialog_cancel') : 'Cancelar';
+        overlay.querySelector('.confirm-ok').textContent = confirmLabel || (window.t ? t('dialog_save') : 'Guardar');
 
         document.body.appendChild(overlay);
         requestAnimationFrame(() => { overlay.classList.add('confirm-visible'); input.focus(); input.select(); });
@@ -183,8 +184,8 @@ function datePickerDialog(opts) {
                 <p class="confirm-message" style="margin-bottom:12px;font-size:14px;color:var(--text-secondary);"></p>
                 <input type="datetime-local" class="prompt-input date-picker-dialog-input" style="width:100%;padding:8px 12px;margin-bottom:16px;border:1px solid var(--border-color,#dadce0);border-radius:8px;font-family:inherit;font-size:14px;">
                 <div class="confirm-actions">
-                    <button class="confirm-btn confirm-cancel">Cancelar</button>
-                    <button class="confirm-btn confirm-ok">Guardar</button>
+                    <button class="confirm-btn confirm-cancel"></button>
+                    <button class="confirm-btn confirm-ok"></button>
                 </div>
             </div>`;
         overlay.querySelector('.confirm-title').textContent = title || (window.t ? t('dialog_change_date_title') : 'Cambiar fecha');
@@ -192,6 +193,7 @@ function datePickerDialog(opts) {
         const input = overlay.querySelector('.date-picker-dialog-input');
         if (defaultVal) input.value = defaultVal;
         overlay.querySelector('.confirm-cancel').textContent = window.t ? t('dialog_cancel') : 'Cancelar';
+        overlay.querySelector('.confirm-ok').textContent = window.t ? t('dialog_save') : 'Guardar';
 
         document.body.appendChild(overlay);
         requestAnimationFrame(() => { overlay.classList.add('confirm-visible'); input.focus(); });

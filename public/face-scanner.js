@@ -1,15 +1,13 @@
 // ============================================================
-// face-scanner.js — Reconocimiento facial en segundo plano.
+// face-scanner.js — Monitor del motor IA facial (v2.4.0) + fallback navegador.
 //
-// Corre ENTERAMENTE en el navegador con face-api.js (modelos servidos
-// desde public/models/, sin ningún servicio externo): ninguna foto ni
-// dato biométrico sale de esta PC. Va procesando las fotos de a una,
-// cediendo el control entre cada una para no competir con la interfaz,
-// y respeta el interruptor "Reconocimiento facial" de Configuración.
+// Cuando el backend tiene el motor nativo ONNX (SCRFD-2.5G + EdgeFace-XS), este
+// archivo NO carga face-api.js ni ocupa el hilo principal: solo consulta
+// /api/faces/status para actualizar la píldora de progreso y avisa al servidor
+// cuando el usuario está scrolleando rápido o reproduciendo un video ("modo invisible").
 //
-// Esta pieza estaba referenciada en index.html en la versión anterior
-// de la app pero el archivo no existía, así que la sección "Personas"
-// nunca llegaba a tener datos. Este archivo la completa.
+// Si el motor ONNX no estuviera disponible en algún entorno, carga face-api.js de
+// forma diferida y ejecuta el escaneo local de respaldo en el navegador.
 // ============================================================
 
 const FACE_MODELS_URL = 'models';
@@ -18,14 +16,61 @@ const YIELD_MS = 120;
 
 let faceApiReady = false;
 let faceApiLoadAttempted = false;
+let faceApiScriptPromise = null;
 let faceScannerStarted = false;
+let lastActivitySentAt = 0;
+
+window.notifyFaceEngineBusy = function (busyMs = 3500) {
+    if (!window.scanStatus || window.scanStatus.faceEngine !== 'onnx') return;
+    if (!window.scanStatus.faceScanning) return;
+    const now = Date.now();
+    if (now - lastActivitySentAt < 2500) return;
+    lastActivitySentAt = now;
+    try {
+        fetch('/api/faces/activity', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ busyMs })
+        }).catch(() => {});
+    } catch (e) {}
+};
+
+function setupUserActivityHints() {
+    let lastScrollY = 0;
+    let lastScrollTime = 0;
+    window.addEventListener('scroll', () => {
+        const now = Date.now();
+        const dy = Math.abs(window.scrollY - lastScrollY);
+        const dt = now - lastScrollTime;
+        lastScrollY = window.scrollY;
+        lastScrollTime = now;
+        if (dt > 0 && dy / dt > 1.2) {
+            window.notifyFaceEngineBusy(3000);
+        }
+    }, { passive: true, capture: true });
+}
+
+function loadFaceApiScript() {
+    if (typeof faceapi !== 'undefined') return Promise.resolve(true);
+    if (faceApiScriptPromise) return faceApiScriptPromise;
+    faceApiScriptPromise = new Promise((resolve) => {
+        const script = document.createElement('script');
+        script.src = 'face-api.js';
+        script.async = true;
+        script.onload = () => resolve(typeof faceapi !== 'undefined');
+        script.onerror = () => resolve(false);
+        document.head.appendChild(script);
+    });
+    return faceApiScriptPromise;
+}
 
 async function ensureFaceApiLoaded() {
     if (faceApiReady) return true;
     if (faceApiLoadAttempted) return faceApiReady;
     faceApiLoadAttempted = true;
 
-    if (typeof faceapi === 'undefined') {
+    const loaded = await loadFaceApiScript();
+    if (!loaded || typeof faceapi === 'undefined') {
         console.warn('[face-scanner] face-api.js no está disponible. El reconocimiento facial se mantendrá desactivado.');
         return false;
     }
@@ -37,9 +82,10 @@ async function ensureFaceApiLoaded() {
             faceapi.nets.faceRecognitionNet.loadFromUri(FACE_MODELS_URL)
         ]);
         faceApiReady = true;
-        console.log('[face-scanner] Modelos cargados. El reconocimiento facial corre localmente en tu navegador.');
+        console.log('[face-scanner] Modelos fallback cargados en el navegador.');
         return true;
     } catch (e) {
+        faceApiLoadAttempted = false;
         console.warn('[face-scanner] No se pudieron cargar los modelos de reconocimiento facial:', e.message);
         return false;
     }
@@ -54,32 +100,30 @@ function loadImageElement(url) {
     });
 }
 
-// Usa la miniatura (no el original) para detectar caras: es mucho más rápido y
-// liviano, ya está cacheada por el servidor, y alcanza sobra de resolución para
-// generar un descriptor facial confiable.
 async function detectFacesForPhoto(photoId) {
     const img = await loadImageElement(`/api/thumbnail?id=${photoId}&size=400`);
     if (!img.naturalWidth || !img.naturalHeight) return [];
 
-    const detections = await faceapi
-        .detectAllFaces(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 }))
-        .withFaceLandmarks()
-        .withFaceDescriptors();
+    try {
+        const detections = await faceapi
+            .detectAllFaces(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 }))
+            .withFaceLandmarks()
+            .withFaceDescriptors();
 
-    // Filtro de calidad: se descartan las caras demasiado chicas (< 40px en la
-    // miniatura de 400px). Las caras minúsculas generan descriptores "ruidosos" que
-    // ensucian el agrupamiento y crean personas falsas de una sola foto.
-    return detections
-        .filter(d => d.detection.box.width >= 40 && d.detection.box.height >= 40)
-        .map(d => ({
-            box: {
-                x: Math.max(0, d.detection.box.x / img.naturalWidth),
-                y: Math.max(0, d.detection.box.y / img.naturalHeight),
-                width: Math.min(1, d.detection.box.width / img.naturalWidth),
-                height: Math.min(1, d.detection.box.height / img.naturalHeight)
-            },
-            descriptor: Array.from(d.descriptor)
-        }));
+        return detections
+            .filter(d => d.detection.box.width >= 40 && d.detection.box.height >= 40)
+            .map(d => ({
+                box: {
+                    x: Math.max(0, d.detection.box.x / img.naturalWidth),
+                    y: Math.max(0, d.detection.box.y / img.naturalHeight),
+                    width: Math.min(1, d.detection.box.width / img.naturalWidth),
+                    height: Math.min(1, d.detection.box.height / img.naturalHeight)
+                },
+                descriptor: Array.from(d.descriptor)
+            }));
+    } finally {
+        img.src = '';
+    }
 }
 
 async function processOnePhoto(photoId) {
@@ -89,18 +133,56 @@ async function processOnePhoto(photoId) {
         return faces.length;
     } catch (e) {
         console.warn(`[face-scanner] No se pudo analizar la foto ${photoId}, se omite:`, e.message);
-        // Aun si falla, se marca como "ya escaneada" para no reintentarla en bucle infinito.
-        try { await API.post(`/api/photos/${photoId}/faces`, { faces: [] }); } catch (e2) { /* se reintentará más adelante */ }
+        try { await API.post(`/api/photos/${photoId}/faces`, { faces: [] }); } catch (e2) {}
         return 0;
     }
 }
 
-async function faceScannerLoop() {
+async function runOnnxStatusMonitor() {
+    let wasScanning = false;
+    while (true) {
+        try {
+            const st = await API.get('/api/faces/status');
+            if (!window.scanStatus) window.scanStatus = {};
+            window.scanStatus.faceEngine = st.engine;
+            window.scanStatus.faceModelLabel = st.modelLabel;
+            window.scanStatus.faceState = st.state;
+            window.scanStatus.faceMode = st.mode;
+            window.scanStatus.faceScanning = st.scanning || st.paused;
+            window.scanStatus.facePaused = Boolean(st.paused);
+            window.scanStatus.faceTotalCount = st.totalEligible || 0;
+            window.scanStatus.faceScannedCount = st.scannedCount || 0;
+            window.scanStatus.faceLegacyCount = st.legacyCount || 0;
+            window.scanStatus.facePhotosPerSec = st.photosPerSec || 0;
+            window._facesCountFetched = true;
+
+            if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
+            if (typeof updateFaceEngineStatusUI === 'function') updateFaceEngineStatusUI(st);
+
+            // Al terminar un ciclo de escaneo facial, refrescar Personas si está abierta
+            const nowScanning = Boolean(st.scanning);
+            if (wasScanning && !nowScanning && st.unscannedCount === 0) {
+                const peoplePage = document.getElementById('page-people');
+                if (peoplePage && peoplePage.classList.contains('active') && typeof loadPeople === 'function') {
+                    loadPeople();
+                }
+            }
+            wasScanning = nowScanning;
+
+            await sleep(nowScanning ? 2500 : 8000);
+        } catch (e) {
+            await sleep(10000);
+        }
+    }
+}
+
+async function runBrowserFallbackLoop() {
     while (true) {
         try {
             const config = await API.get('/api/config');
             if (config.faceRecognitionEnabled === false) {
                 window.scanStatus.faceScanning = false;
+                if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
                 await sleep(10000);
                 continue;
             }
@@ -108,6 +190,7 @@ async function faceScannerLoop() {
             const ready = await ensureFaceApiLoaded();
             if (!ready) {
                 window.scanStatus.faceScanning = false;
+                if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
                 await sleep(30000);
                 continue;
             }
@@ -133,32 +216,47 @@ async function faceScannerLoop() {
 
             let facesFoundThisBatch = 0;
             for (const p of photos) {
+                if (window.appConfig && window.appConfig.faceRecognitionEnabled === false) {
+                    window.scanStatus.faceScanning = false;
+                    if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
+                    break;
+                }
                 facesFoundThisBatch += await processOnePhoto(p.id);
                 window.scanStatus.faceScannedCount++;
                 if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
                 await sleep(document.hidden ? YIELD_MS * 4 : YIELD_MS);
             }
 
-            // Reagrupar SOLO si este lote realmente aportó caras nuevas. Antes se
-            // reagrupaba cada 25 fotos Y al final de cada lote, aun cuando el lote no
-            // tuviera ninguna cara (paisajes, capturas de pantalla, etc.). Como el
-            // reagrupado es O(caras × personas), en bibliotecas grandes eso repetía un
-            // cálculo caro cientos de veces sin aportar nada. Así, "Personas" se sigue
-            // actualizando a medida que aparecen caras, pero sin trabajo desperdiciado.
+            // Reagrupar SOLO si este lote realmente aportó caras nuevas.
             if (facesFoundThisBatch > 0) {
-                try { await API.post('/api/faces/cluster', {}); } catch (e) { /* no crítico */ }
+                try { await API.post('/api/faces/cluster', {}); } catch (e) {}
             }
         } catch (e) {
-            console.warn('[face-scanner] Error en el ciclo de reconocimiento facial:', e.message);
+            console.warn('[face-scanner] Error en el ciclo fallback de reconocimiento facial:', e.message);
             await sleep(10000);
         }
     }
 }
 
+async function initFaceScanner() {
+    setupUserActivityHints();
+    try {
+        const st = await API.get('/api/faces/status');
+        if (!window.scanStatus) window.scanStatus = {};
+        window.scanStatus.faceEngine = st.engine;
+        window.scanStatus.faceModelLabel = st.modelLabel;
+        if (st && st.engine === 'onnx') {
+            runOnnxStatusMonitor();
+            return;
+        }
+    } catch (e) {
+        // Si falló el endpoint de estado, esperar un poco y caer a fallback
+    }
+    runBrowserFallbackLoop();
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     if (faceScannerStarted) return;
     faceScannerStarted = true;
-    // Arranca en segundo plano unos segundos después de cargar, para no competir
-    // con la carga inicial de la interfaz y las miniaturas visibles.
-    setTimeout(() => { faceScannerLoop(); }, 3000);
+    setTimeout(() => { initFaceScanner(); }, 2500);
 });

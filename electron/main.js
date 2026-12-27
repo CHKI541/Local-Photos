@@ -42,20 +42,41 @@ if (!gotLock) {
     //  parcha fs para poder LEER de ahí, así que servir la UI estática funciona.
     //  OJO: escribir db.json NO puede ir dentro del asar — ver HANDOFF_CLAUDE.md,
     //  hay que mover db.json a app.getPath('userData').)
+    let serverReady = null;
+    let activePort = PORT;
+
     function startServer() {
         try {
-            require(path.join(__dirname, '..', 'server.js'));
+            const srv = require(path.join(__dirname, '..', 'server.js'));
+            serverModule = srv;
+            serverReady = srv && srv.serverReady ? srv.serverReady : Promise.resolve({ port: PORT });
         } catch (e) {
             console.error('No se pudo iniciar el servidor interno:', e);
+            serverReady = Promise.reject(e);
         }
+        return serverReady;
     }
 
-    // Poll hasta que el servidor conteste, así la ventana no carga una página en blanco.
-    function waitForServer(url, timeoutMs = 20000) {
+    // Poll hasta que /api/health confirme que el servidor que responde es Local Photos.
+    function waitForServer(port, timeoutMs = 20000) {
         const start = Date.now();
+        const healthUrl = `http://127.0.0.1:${port}/api/health`;
         return new Promise((resolve, reject) => {
             (function ping() {
-                const req = http.get(url, res => { res.resume(); resolve(); });
+                const req = http.get(healthUrl, res => {
+                    let body = '';
+                    res.on('data', chunk => { body += chunk; });
+                    res.on('end', () => {
+                        try {
+                            const data = JSON.parse(body);
+                            if (res.statusCode === 200 && data && data.app === 'local-photos') {
+                                return resolve();
+                            }
+                        } catch (e) { /* reintentar */ }
+                        if (Date.now() - start > timeoutMs) return reject(new Error('health mismatch'));
+                        setTimeout(ping, 300);
+                    });
+                });
                 req.on('error', () => {
                     if (Date.now() - start > timeoutMs) return reject(new Error('timeout'));
                     setTimeout(ping, 300);
@@ -91,11 +112,35 @@ if (!gotLock) {
             return { action: 'deny' };
         });
 
-        const appUrl = `http://localhost:${PORT}`;
-        waitForServer(appUrl)
-            .then(() => mainWindow.loadURL(appUrl))
+        Promise.resolve(serverReady)
+            .then(info => {
+                activePort = (info && info.port) ? info.port : PORT;
+                return waitForServer(activePort);
+            })
+            .then(() => mainWindow.loadURL(`http://127.0.0.1:${activePort}`))
             .catch(() => mainWindow.loadURL('data:text/html,<h2 style="font-family:sans-serif;padding:40px">No se pudo iniciar Local Photos. Cerrá y volvé a abrir la aplicación.</h2>'));
     }
+
+    let quitFlushed = false;
+    let serverModule = null;
+    app.on('before-quit', (e) => {
+        if (quitFlushed) return;
+        quitFlushed = true;
+        try {
+            if (serverModule && serverModule.faceEngine && typeof serverModule.faceEngine.shutdown === 'function') {
+                serverModule.faceEngine.shutdown();
+            }
+        } catch (err) {}
+        try {
+            const db = require(path.join(__dirname, '..', 'database.js'));
+            if (db && typeof db.saveAll === 'function') {
+                e.preventDefault();
+                Promise.resolve(db.saveAll())
+                    .catch(() => {})
+                    .finally(() => app.quit());
+            }
+        } catch (err) { /* salir igual si database aún no cargó */ }
+    });
 
     app.whenReady().then(() => {
         startServer();

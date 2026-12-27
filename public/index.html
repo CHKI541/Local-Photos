@@ -64,7 +64,7 @@
             </nav>
 
             <footer class="sidebar-footer">
-                <button id="btnSettings" class="sidebar-settings-link" data-i18n="sidebar_configure_folders"><i class="fa-solid fa-gear"></i> Configurar carpetas</button>
+                <button id="btnSettings" class="sidebar-settings-link"><i class="fa-solid fa-gear"></i> <span data-i18n="sidebar_configure_folders">Configurar carpetas</span></button>
                 <span data-i18n="sidebar_footer">App local · sin conexión a servidores externos</span>
             </footer>
         </aside>
@@ -220,6 +220,8 @@
                             </button>
                         </div>
                     </div>
+                    <div id="peopleUpgradeBanner" class="people-upgrade-banner" style="display: none;"></div>
+                    <div id="peopleSuggestionsBanner" class="people-suggestions-banner" style="display: none;"></div>
                     <div id="peopleGrid" class="people-grid">
                         <!-- Las caras circulares se inyectarán aquí -->
                     </div>
@@ -275,7 +277,7 @@
 
                         <div class="add-folder-form">
                             <input type="text" id="newFolderPathInput" data-i18n-placeholder="settings_folder_placeholder" placeholder="Ej: E:\Fotos o C:\Users\usuario\Pictures" class="settings-input">
-                            <button id="btnBrowseFolder" type="button" class="settings-btn-secondary" data-i18n="settings_browse_button"><i class="fa-regular fa-folder-open"></i> Explorar...</button>
+                            <button id="btnBrowseFolder" type="button" class="settings-btn-secondary"><i class="fa-regular fa-folder-open"></i> <span data-i18n="settings_browse_button">Explorar...</span></button>
                             <button id="btnAddFolder" class="settings-btn-primary" data-i18n="settings_add_folder_button">Añadir Carpeta</button>
                         </div>
 
@@ -319,6 +321,30 @@
 
                             <div id="thresholdValueText" class="threshold-value-text">
                                 Precisión actual: 0.44
+                            </div>
+
+                            <h3 style="margin-top: 20px;" data-i18n="settings_face_mode_title">Rendimiento en segundo plano</h3>
+                            <p data-i18n="settings_face_mode_description">Controla cuántos recursos de PC usa el análisis facial mientras trabajas.</p>
+                            <div id="faceScanModeGroup" class="face-mode-group" role="group">
+                                <button type="button" class="face-mode-btn" data-mode="eco">
+                                    <i class="fa-solid fa-leaf"></i> <span data-i18n="settings_face_mode_eco">Ahorro</span>
+                                </button>
+                                <button type="button" class="face-mode-btn active" data-mode="balanced">
+                                    <i class="fa-solid fa-scale-balanced"></i> <span data-i18n="settings_face_mode_balanced">Equilibrado</span>
+                                </button>
+                                <button type="button" class="face-mode-btn" data-mode="fast">
+                                    <i class="fa-solid fa-bolt"></i> <span data-i18n="settings_face_mode_fast">Rápido</span>
+                                </button>
+                            </div>
+
+                            <div id="faceEngineStatusRow" class="face-engine-status-box">
+                                <div class="face-engine-status-info">
+                                    <i class="fa-solid fa-microchip"></i>
+                                    <span id="faceEngineStatusText">SCRFD-2.5G + EdgeFace-XS</span>
+                                </div>
+                                <button type="button" id="btnRescanFaces" class="settings-btn-secondary face-rescan-btn">
+                                    <i class="fa-solid fa-wand-magic-sparkles"></i> <span data-i18n="settings_face_rescan_button">Re-analizar rostros</span>
+                                </button>
                             </div>
                         </div>
 
@@ -369,8 +395,8 @@
                             <h3 data-i18n="settings_update_title">Versión y Actualizaciones</h3>
                             <p data-i18n="settings_update_description">Comprueba si hay una nueva versión disponible en GitHub.</p>
                             <div class="add-folder-form" style="margin-top: 10px;">
-                                <span id="appVersionBadge" style="font-weight: 600; font-size: 0.95rem; color: var(--text-secondary); display: flex; align-items: center; background: rgba(99, 102, 241, 0.1); padding: 6px 12px; border-radius: 6px;">Local Photos v2.2.1</span>
-                                <button id="btnCheckUpdate" type="button" class="settings-btn-secondary" data-i18n="settings_check_update_button"><i class="fa-solid fa-arrows-rotate"></i> Buscar actualización</button>
+                                <span id="appVersionBadge" style="font-weight: 600; font-size: 0.95rem; color: var(--text-secondary); display: flex; align-items: center; background: rgba(99, 102, 241, 0.1); padding: 6px 12px; border-radius: 6px;">Local Photos v2.4.0</span>
+                                <button id="btnCheckUpdate" type="button" class="settings-btn-secondary"><i class="fa-solid fa-arrows-rotate"></i> <span data-i18n="settings_check_update_button">Buscar actualización</span></button>
                             </div>
                             <div id="updateStatusNotice" style="display: none; margin-top: 12px; padding: 10px 14px; border-radius: 8px; font-size: 0.9rem; border: 1px solid transparent;"></div>
                             
@@ -414,6 +440,7 @@
                     <button class="selection-action-btn" id="btnSelChangeDate" data-i18n-title="selection_change_date_title"><i class="fa-regular fa-calendar-days"></i></button>
                     <button class="selection-action-btn" id="btnSelAddAlbum" data-i18n-title="selection_add_album_title"><i class="fa-solid fa-folder-plus"></i></button>
                     <button class="selection-action-btn" id="btnSelRemoveAlbum" data-i18n-title="selection_remove_album_title" style="display: none;"><i class="fa-solid fa-folder-minus"></i></button>
+                    <button class="selection-action-btn" id="btnSelRemovePerson" data-i18n-title="selection_remove_person_title" style="display: none;"><i class="fa-solid fa-user-minus"></i></button>
                     <button class="selection-action-btn" id="btnSelDownload" data-i18n-title="selection_download_title"><i class="fa-solid fa-download"></i></button>
                     <button class="selection-action-btn selection-action-danger" id="btnSelTrash" data-i18n-title="selection_trash_title"><i class="fa-regular fa-trash-can"></i></button>
                     <button class="selection-action-btn" id="btnSelRestore" data-i18n-title="selection_restore_title" style="display: none;"><i class="fa-solid fa-clock-rotate-left"></i></button>
@@ -483,8 +510,7 @@
     <!-- Leaflet Map JS — copia local (antes venía de un CDN). -->
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="ui-helpers.js"></script>
-    <!-- face-api.js library for Browser Face Detection (Local, 100% offline) -->
-    <script src="face-api.js"></script>
+    <!-- face-api.js se carga de forma diferida desde face-scanner.js solo como fallback si no está el motor ONNX -->
     <script src="app.js"></script>
     <script src="lightbox.js"></script>
     <script src="face-scanner.js"></script>

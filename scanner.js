@@ -4,7 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const exifParser = require('exif-parser');
 const db = require('./database');
-const { APP_DATA_DIR, isPathUnderFolder } = require('./paths');
+const { APP_DATA_DIR, THUMBNAIL_SIZES, thumbnailCachePath, isPathUnderFolder } = require('./paths');
 const { SUPPORTED_EXTENSIONS, isVideoExt } = require('./mediaTypes');
 const { mapWithConcurrency } = require('./concurrency');
 const { displayDimensions } = require('./exifUtils');
@@ -35,7 +35,10 @@ function extractDateFromFilename(filename) {
         const month = parseInt(mo, 10) - 1;
         const day = parseInt(d, 10);
         if (year >= 1990 && year <= 2035 && month >= 0 && month <= 11 && day >= 1 && day <= 31) {
-            return new Date(year, month, day, 12, 0, 0);
+            const candidate = new Date(Date.UTC(year, month, day, 12, 0, 0));
+            if (candidate.getUTCFullYear() === year && candidate.getUTCMonth() === month && candidate.getUTCDate() === day) {
+                return candidate;
+            }
         }
         return null;
     };
@@ -111,7 +114,9 @@ async function extractMetadata(filePath, stat) {
                     if (isValidDate(exifDate)) finalDate = exifDate;
                 }
 
-                if (result.tags.GPSLatitude && result.tags.GPSLongitude) {
+                if (typeof result.tags.GPSLatitude === 'number' && !Number.isNaN(result.tags.GPSLatitude) &&
+                    typeof result.tags.GPSLongitude === 'number' && !Number.isNaN(result.tags.GPSLongitude) &&
+                    (result.tags.GPSLatitude !== 0 || result.tags.GPSLongitude !== 0)) {
                     latitude = result.tags.GPSLatitude;
                     longitude = result.tags.GPSLongitude;
                 }
@@ -218,7 +223,7 @@ async function startScan() {
         // Fase 1: listar archivos de todas las carpetas (rápido, solo directorios).
         // Se hace antes de procesar para poder mostrar un progreso global real
         // ("2.400 / 50.000") en vez de solo el de la carpeta actual.
-        const allFiles = [];
+        const allFilesSet = new Set();
         for (const folder of folders) {
             if (!fsSync.existsSync(folder)) {
                 console.log(`[scanner] La carpeta no existe, se omite: ${folder}`);
@@ -226,8 +231,9 @@ async function startScan() {
             }
             scanState.currentFolder = folder;
             const found = await collectFiles(folder);
-            found.forEach(f => allFiles.push(f));
+            found.forEach(f => allFilesSet.add(f));
         }
+        const allFiles = Array.from(allFilesSet);
 
         scanState.totalFiles = allFiles.length;
         scanState.currentAction = 'processing';
@@ -263,9 +269,14 @@ async function startScan() {
 
             if (wasModified) {
                 // El contenido del archivo cambió: las caras detectadas antes ya no
-                // son de fiar, se limpian para que se vuelvan a analizar.
+                // son de fiar, se limpian para que se vuelvan a analizar, junto con
+                // las miniaturas cacheadas viejas.
                 db.clearFacesForPhoto(meta.id);
                 db.setPhotoFacesScanned(meta.id, false);
+                db.setVideoThumbGenerated(meta.id, false);
+                THUMBNAIL_SIZES.forEach(sz => {
+                    fs.unlink(thumbnailCachePath(meta.id, sz)).catch(() => {});
+                });
             }
 
             if (isNew) newCount++; else updateCount++;
@@ -285,16 +296,19 @@ async function startScan() {
         scanState.currentAction = 'cleaning';
 
         // Limpiar de la base de datos las fotos que ya no existen en disco.
-        // OJO: las fotos en la papelera tienen su `path` apuntando a la carpeta de
-        // papelera de la app (fuera de las carpetas configuradas) a propósito, así
-        // que se excluyen de esta comprobación; si no, cada escaneo las borraría del
-        // índice (el archivo seguiría en la papelera, pero la app dejaría de saber
-        // que existe).
+        // OJO:
+        //  1) Las fotos en la papelera apuntan a la carpeta de papelera de la app (fuera
+        //     de las carpetas configuradas) -> se excluyen siempre.
+        //  2) Si una carpeta configurada está offline (p. ej. disco USB desconectado),
+        //     NO se borran sus fotos del índice para no perder caras/álbumes/favoritos.
+        const onlineFolders = new Set(folders.filter(f => fsSync.existsSync(f)));
         const missingPaths = [];
         for (const photo of db.photos) {
             if (photo.trashedAt) continue;
-            const isUnderActiveFolder = folders.some(folder => isPathUnderFolder(photo.path, folder));
-            if (!isUnderActiveFolder || !fsSync.existsSync(photo.path)) {
+            const matchingFolders = folders.filter(folder => isPathUnderFolder(photo.path, folder));
+            if (matchingFolders.length === 0) {
+                missingPaths.push(photo.path);
+            } else if (matchingFolders.some(f => onlineFolders.has(f)) && !fsSync.existsSync(photo.path)) {
                 missingPaths.push(photo.path);
             }
         }

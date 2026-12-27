@@ -3,8 +3,15 @@ const path = require('path');
 const fs = require('fs');
 const https = require('https');
 const sharp = require('sharp');
+sharp.cache(false); // evita bloqueos EBUSY/EPERM en Windows y reduce uso de RAM
 const archiver = require('archiver');
-const { spawn, exec, execFile } = require('child_process');
+const { spawn, execFile } = require('child_process');
+
+let APP_VERSION = '2.4.0';
+try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    if (pkg && pkg.version) APP_VERSION = pkg.version;
+} catch (e) {}
 
 let FFMPEG_BIN = 'ffmpeg';
 try {
@@ -19,13 +26,15 @@ try {
 const db = require('./database');
 const scanner = require('./scanner');
 const mediaActions = require('./mediaActions');
+const faceClustering = require('./faceClustering');
+const { createFaceEngine } = require('./faceEngine');
 const { CACHE_DIR, TRASH_DIR, THUMBNAIL_SIZES, thumbnailCachePath, faceCachePath, isPathUnderFolder } = require('./paths');
 const { mimeFor } = require('./mediaTypes');
 const { displayDimensions } = require('./exifUtils');
 const { mapWithConcurrency } = require('./concurrency');
 
 const app = express();
-const PORT = process.env.PORT || 8080;
+const PORT = parseInt(process.env.PORT, 10) || 8080;
 
 [CACHE_DIR, TRASH_DIR].forEach(dir => {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -69,6 +78,7 @@ function streamFile(req, res, filePath, extraHeaders = {}) {
         res.setHeader('Accept-Ranges', 'bytes');
 
         const range = req.headers.range;
+        let stream;
         if (range) {
             const match = /bytes=(\d*)-(\d*)/.exec(range);
             let start = match && match[1] !== '' ? parseInt(match[1], 10) : 0;
@@ -82,11 +92,21 @@ function streamFile(req, res, filePath, extraHeaders = {}) {
             res.status(206);
             res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
             res.setHeader('Content-Length', end - start + 1);
-            fs.createReadStream(filePath, { start, end }).pipe(res);
+            stream = fs.createReadStream(filePath, { start, end });
         } else {
             res.setHeader('Content-Length', stat.size);
-            fs.createReadStream(filePath).pipe(res);
+            stream = fs.createReadStream(filePath);
         }
+
+        stream.on('error', (err) => {
+            console.error('Error en stream de archivo:', filePath, err.message);
+            if (!res.headersSent) res.status(500).end('Error al leer archivo');
+            else res.end();
+        });
+        res.on('close', () => {
+            if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
     } catch (e) {
         if (!res.headersSent) {
             console.error('Error enviando archivo:', filePath, e.message);
@@ -95,12 +115,18 @@ function streamFile(req, res, filePath, extraHeaders = {}) {
     }
 }
 
-// ============================== Config / Escaneo ==============================
+// ============================== Salud / Config / Escaneo ==============================
 
-app.get('/api/config', (req, res) => { res.json(db.config); });
+app.get('/api/health', (req, res) => {
+    res.json({ ok: true, app: 'local-photos', version: APP_VERSION });
+});
+
+app.get('/api/config', (req, res) => {
+    res.json({ ...db.config, version: APP_VERSION });
+});
 
 app.post('/api/config', async (req, res) => {
-    const { folders, clusterThreshold, faceRecognitionEnabled, trashRetentionDays, showHebrewDate, sortByHebrewDate, memoriesHebrewDate, scanOnStartup } = req.body || {};
+    const { folders, clusterThreshold, faceRecognitionEnabled, faceScanMode, trashRetentionDays, showHebrewDate, sortByHebrewDate, memoriesHebrewDate, scanOnStartup } = req.body || {};
     const patch = {};
     if (folders !== undefined) {
         if (!Array.isArray(folders)) return res.status(400).json({ error: 'folders debe ser un array' });
@@ -108,28 +134,69 @@ app.post('/api/config', async (req, res) => {
     }
     if (clusterThreshold !== undefined) patch.clusterThreshold = clusterThreshold;
     if (faceRecognitionEnabled !== undefined) patch.faceRecognitionEnabled = faceRecognitionEnabled;
+    if (faceScanMode !== undefined) patch.faceScanMode = faceScanMode;
     if (trashRetentionDays !== undefined) patch.trashRetentionDays = trashRetentionDays;
     if (showHebrewDate !== undefined) patch.showHebrewDate = showHebrewDate;
     if (sortByHebrewDate !== undefined) patch.sortByHebrewDate = sortByHebrewDate;
     if (memoriesHebrewDate !== undefined) patch.memoriesHebrewDate = memoriesHebrewDate;
     if (scanOnStartup !== undefined) patch.scanOnStartup = scanOnStartup;
     await db.saveConfig(patch);
-    res.json({ success: true, config: db.config });
+    faceEngine.applyConfig();
+    res.json({ success: true, config: { ...db.config, version: APP_VERSION } });
 });
 
-app.post('/api/browse-folder', (req, res) => {
-    // IMPORTANTE: se fuerza la salida de PowerShell a UTF-8 antes de escribir la ruta.
-    // Sin esto, PowerShell emite en la página de códigos de la consola (no UTF-8) y las
-    // rutas con caracteres no-ASCII (hebreo, árabe, tildes, etc.) llegaban a Node como
-    // signos de pregunta "?" — por eso "Explorar" no servía con carpetas en hebreo.
-    const psScript = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [System.Reflection.Assembly]::LoadWithPartialName("System.windows.forms") | Out-Null; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.ShowNewFolderButton = $true; if ($f.ShowDialog() -eq "OK") { [Console]::Out.Write($f.SelectedPath) }';
-    execFile('powershell.exe', ['-NoProfile', '-Command', psScript], { encoding: 'utf8' }, (error, stdout) => {
-        if (error) {
-            console.error('[server] Error al abrir el explorador de carpetas:', error.message);
+app.post('/api/browse-folder', async (req, res) => {
+    // 1) Si corre dentro de Electron, usar el diálogo nativo (más rápido, siempre al frente y multiplataforma).
+    if (process.versions && process.versions.electron) {
+        try {
+            const { dialog, BrowserWindow } = require('electron');
+            const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0] || undefined;
+            const result = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+            return res.json({ folderPath: result.canceled ? '' : (result.filePaths[0] || '') });
+        } catch (err) {
+            console.error('[server] Error al abrir diálogo de Electron:', err.message);
             return res.status(500).json({ error: 'No se pudo abrir el explorador' });
         }
-        const folderPath = (stdout || '').trim();
-        res.json({ folderPath });
+    }
+
+    // 2) Fallback cuando corre fuera de Electron (node server.js).
+    if (process.platform === 'win32') {
+        // IMPORTANTE: se fuerza la salida de PowerShell a UTF-8 antes de escribir la ruta.
+        // Sin esto, PowerShell emite en la página de códigos de la consola (no UTF-8) y las
+        // rutas con caracteres no-ASCII (hebreo, árabe, tildes, etc.) llegaban a Node como
+        // signos de pregunta "?". Además se usa un Form TopMost como dueño para que el
+        // diálogo no quede escondido detrás del navegador.
+        const psScript = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $top = New-Object System.Windows.Forms.Form; $top.TopMost = $true; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.ShowNewFolderButton = $true; if ($f.ShowDialog($top) -eq "OK") { [Console]::Out.Write($f.SelectedPath) }; $top.Dispose()';
+        return execFile('powershell.exe', ['-NoProfile', '-Sta', '-Command', psScript], { encoding: 'utf8', windowsHide: true }, (error, stdout) => {
+            if (error) {
+                console.error('[server] Error al abrir el explorador de carpetas:', error.message);
+                return res.status(500).json({ error: 'No se pudo abrir el explorador' });
+            }
+            res.json({ folderPath: (stdout || '').trim() });
+        });
+    }
+
+    if (process.platform === 'darwin') {
+        return execFile('osascript', ['-e', 'POSIX path of (choose folder)'], { encoding: 'utf8' }, (error, stdout) => {
+            if (error) {
+                // Cancelar devuelve código != 0 en osascript
+                if (error.message && error.message.includes('-128')) return res.json({ folderPath: '' });
+                console.error('[server] Error al abrir selector macOS:', error.message);
+                return res.status(500).json({ error: 'No se pudo abrir el explorador' });
+            }
+            res.json({ folderPath: (stdout || '').trim() });
+        });
+    }
+
+    // Linux: intentar zenity y luego kdialog
+    execFile('zenity', ['--file-selection', '--directory'], { encoding: 'utf8' }, (err, stdout) => {
+        if (!err) return res.json({ folderPath: (stdout || '').trim() });
+        if (err.code !== 'ENOENT') return res.json({ folderPath: '' }); // usuario canceló
+        execFile('kdialog', ['--getexistingdirectory'], { encoding: 'utf8' }, (err2, stdout2) => {
+            if (!err2) return res.json({ folderPath: (stdout2 || '').trim() });
+            if (err2.code !== 'ENOENT') return res.json({ folderPath: '' });
+            res.status(500).json({ error: 'No se pudo abrir el explorador' });
+        });
     });
 });
 
@@ -145,7 +212,8 @@ app.post('/api/scan/start', (req, res) => {
     if (scanner.getIsScanning()) return res.json({ status: 'already_scanning' });
     scanner.startScan()
         .then(() => console.log('[server] Escaneo completado'))
-        .catch(err => console.error('[server] Error en escaneo:', err));
+        .catch(err => console.error('[server] Error en escaneo:', err))
+        .finally(() => faceEngine.wake());
     res.json({ status: 'started' });
 });
 
@@ -178,7 +246,13 @@ app.get('/api/photos', (req, res) => {
 
     if (search) {
         const q = search.toLowerCase();
-        const byPerson = new Set(db.faces.filter(f => f.name && f.name.toLowerCase().includes(q)).map(f => f.photoId));
+        const byPerson = new Set();
+        for (const f of db.faces) {
+            const name = f.name || (f.clusterId ? db.getClusterName(f.clusterId) : null);
+            if (name && name !== 'Sin nombre' && name.toLowerCase().includes(q)) {
+                byPerson.add(f.photoId);
+            }
+        }
         list = list.filter(p => p.filename.toLowerCase().includes(q) || p.path.toLowerCase().includes(q) || byPerson.has(p.id));
     }
 
@@ -284,41 +358,53 @@ async function generateVideoThumbnail(photo, size = 400) {
         return fs.existsSync(cp) ? cp : null;
     }
 
+    const extractFrameWithFfmpeg = (seekSec, tmpFramePath) => new Promise((resolve, reject) => {
+        execFile(
+            FFMPEG_BIN,
+            ['-ss', seekSec, '-i', photo.path, '-vframes', '1', '-q:v', '2', tmpFramePath, '-y'],
+            { windowsHide: true, timeout: 20000 },
+            (err, _stdout, stderr) => {
+                if (!photo.duration && stderr) {
+                    const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr);
+                    if (m) {
+                        const seconds = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+                        if (Number.isFinite(seconds) && seconds > 0) db.setPhotoDuration(photo.id, seconds);
+                    }
+                }
+                if (err) reject(err);
+                else resolve();
+            }
+        );
+    });
+
+    const saveFrameThumbs = async (tmpFramePath) => {
+        if (!photo.width || !photo.height) {
+            try {
+                const meta = await sharp(tmpFramePath, { failOn: 'none' }).metadata();
+                if (meta.width && meta.height) db.updatePhotoDimensions(photo.id, meta.width, meta.height);
+            } catch (e) {}
+        }
+        await Promise.all(THUMBNAIL_SIZES.map(sz =>
+            sharp(tmpFramePath, { failOn: 'none' })
+                .resize(sz, sz, { fit: 'inside', withoutEnlargement: true })
+                .jpeg({ quality: 82 })
+                .toFile(thumbnailCachePath(photo.id, sz))
+        ));
+        db.setVideoThumbGenerated(photo.id, true);
+        try { fs.unlinkSync(tmpFramePath); } catch (e) {}
+        return thumbnailCachePath(photo.id, size);
+    };
+
     const promise = (async () => {
         const tmpFramePath = path.join(CACHE_DIR, `tmp_vidframe_${photo.id}_${Date.now()}.jpg`);
         try {
             const seekSec = (photo.duration && photo.duration > 1.5) ? '00:00:01' : '00:00:00';
-            await new Promise((resolve, reject) => {
-                execFile(FFMPEG_BIN, ['-ss', seekSec, '-i', photo.path, '-vframes', '1', '-q:v', '2', tmpFramePath, '-y'], { windowsHide: true }, (err) => err ? reject(err) : resolve());
-            });
-
-            if (fs.existsSync(tmpFramePath)) {
-                await Promise.all(THUMBNAIL_SIZES.map(sz =>
-                    sharp(tmpFramePath)
-                        .resize(sz, sz, { fit: 'inside', withoutEnlargement: true })
-                        .jpeg({ quality: 82 })
-                        .toFile(thumbnailCachePath(photo.id, sz))
-                ));
-                db.setVideoThumbGenerated(photo.id, true);
-                try { fs.unlinkSync(tmpFramePath); } catch (e) {}
-                return thumbnailCachePath(photo.id, size);
-            }
+            await extractFrameWithFfmpeg(seekSec, tmpFramePath);
+            if (fs.existsSync(tmpFramePath)) return await saveFrameThumbs(tmpFramePath);
         } catch (e1) {
             try {
-                await new Promise((resolve, reject) => {
-                    execFile(FFMPEG_BIN, ['-ss', '00:00:00', '-i', photo.path, '-vframes', '1', '-q:v', '2', tmpFramePath, '-y'], { windowsHide: true }, (err) => err ? reject(err) : resolve());
-                });
-                if (fs.existsSync(tmpFramePath)) {
-                    await Promise.all(THUMBNAIL_SIZES.map(sz =>
-                        sharp(tmpFramePath)
-                            .resize(sz, sz, { fit: 'inside', withoutEnlargement: true })
-                            .jpeg({ quality: 82 })
-                            .toFile(thumbnailCachePath(photo.id, sz))
-                    ));
-                    db.setVideoThumbGenerated(photo.id, true);
-                    try { fs.unlinkSync(tmpFramePath); } catch (e) {}
-                    return thumbnailCachePath(photo.id, size);
-                }
+                await extractFrameWithFfmpeg('00:00:00', tmpFramePath);
+                if (fs.existsSync(tmpFramePath)) return await saveFrameThumbs(tmpFramePath);
             } catch (e2) {
                 console.warn(`[server] No se pudo generar miniatura para el video ${photo.filename}:`, e2.message);
             }
@@ -397,9 +483,12 @@ app.post('/api/thumbnail/:id', async (req, res) => {
     if (width && height && (!photo.width || !photo.height)) db.updatePhotoDimensions(photo.id, width, height);
 
     if (!imageBase64 || typeof imageBase64 !== 'string') {
-        // El navegador no pudo generar un frame (códec no soportado, etc.). Se marca
-        // igual como "intentado" para no reintentarlo en bucle infinito; el video
-        // se sigue viendo en la biblioteca, solo sin miniatura (ver createPhotoItemElement).
+        // El navegador no pudo generar un frame (p. ej. MKV/AVI/WMV). Intentar primero
+        // con ffmpeg del lado del servidor antes de rendirse y marcar como omitido.
+        if (photo.isVideo && fs.existsSync(photo.path)) {
+            const generatedPath = await generateVideoThumbnail(photo, 400);
+            if (generatedPath) return res.json({ success: true, generatedByFfmpeg: true });
+        }
         db.setVideoThumbGenerated(photo.id, true);
         return res.json({ success: true, skipped: true });
     }
@@ -468,7 +557,9 @@ app.post('/api/photos/batch', async (req, res) => {
             case 'changeDate': {
                 const { dateTaken } = req.body || {};
                 if (!dateTaken) return res.status(400).json({ error: 'dateTaken requerida' });
-                return res.json({ success: true, count: db.updatePhotoDates(ids, dateTaken) });
+                const parsed = new Date(dateTaken);
+                if (Number.isNaN(parsed.getTime())) return res.status(400).json({ error: 'Fecha inválida' });
+                return res.json({ success: true, count: db.updatePhotoDates(ids, parsed.toISOString()) });
             }
             default:
                 return res.status(400).json({ error: `Acción desconocida: ${action}` });
@@ -482,7 +573,9 @@ app.post('/api/photos/batch', async (req, res) => {
 app.post('/api/photos/:id/date', (req, res) => {
     const { dateTaken } = req.body || {};
     if (!dateTaken) return res.status(400).json({ error: 'dateTaken requerida' });
-    const success = db.updatePhotoDate(req.params.id, dateTaken);
+    const parsed = new Date(dateTaken);
+    if (Number.isNaN(parsed.getTime())) return res.status(400).json({ error: 'Fecha inválida' });
+    const success = db.updatePhotoDate(req.params.id, parsed.toISOString());
     if (!success) return res.status(404).json({ error: 'Foto no encontrada' });
     res.json({ success: true });
 });
@@ -506,10 +599,18 @@ app.get('/api/download/zip', async (req, res) => {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="fotos-${Date.now()}.zip"`);
 
-    const archive = archiver('zip', { zlib: { level: 6 } });
+    const archive = (typeof archiver === 'function')
+        ? archiver('zip', { zlib: { level: 6 } })
+        : new archiver.ZipArchive({ zlib: { level: 6 } });
     archive.on('error', (err) => {
         console.error('Error creando zip:', err.message);
         if (!res.headersSent) res.status(500).end();
+        else res.end();
+    });
+    res.on('close', () => {
+        if (!res.writableEnded) {
+            try { archive.abort(); } catch (e) {}
+        }
     });
     archive.pipe(res);
 
@@ -525,13 +626,25 @@ app.get('/api/download/zip', async (req, res) => {
         usedNames.add(name);
         archive.file(photo.path, { name });
     }
-    await archive.finalize();
+    try {
+        await archive.finalize();
+    } catch (err) {
+        if (!res.headersSent) res.status(500).end();
+    }
 });
 
 // ============================== Álbumes ==============================
 
 app.get('/api/albums', (req, res) => {
-    const list = db.albums.map(a => ({ ...a, photoCount: a.photoIds.length }));
+    const list = db.albums.map(a => {
+        const activeIds = a.photoIds.filter(pid => {
+            const p = db.getPhotoById(pid);
+            return p && !p.trashedAt;
+        });
+        const coverPhoto = a.coverPhotoId ? db.getPhotoById(a.coverPhotoId) : null;
+        const coverPhotoId = (coverPhoto && !coverPhoto.trashedAt) ? coverPhoto.id : (activeIds[0] || null);
+        return { ...a, photoCount: activeIds.length, coverPhotoId };
+    });
     list.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
     res.json(list);
 });
@@ -580,6 +693,44 @@ app.delete('/api/albums/:id/photos', (req, res) => {
 
 // ============================== Caras / Personas ==============================
 
+let clusterQueue = Promise.resolve();
+
+function runSerializedClustering() {
+    const resultPromise = clusterQueue.then(
+        () => faceClustering.clusterUnassigned(),
+        () => faceClustering.clusterUnassigned()
+    );
+    clusterQueue = resultPromise.catch(() => {});
+    return resultPromise;
+}
+
+const faceEngine = createFaceEngine({
+    scanner,
+    runClustering: runSerializedClustering
+});
+
+app.get('/api/faces/status', (req, res) => {
+    res.json(faceEngine.getStatus());
+});
+
+app.post('/api/faces/activity', (req, res) => {
+    const busyMs = req.body && req.body.busyMs !== undefined ? req.body.busyMs : 3500;
+    faceEngine.notifyUserActivity(busyMs);
+    res.json({ success: true });
+});
+
+app.post('/api/faces/rescan', async (req, res) => {
+    try {
+        const onlyLegacy = Boolean(req.body && req.body.onlyLegacy);
+        const preserveNames = !(req.body && req.body.preserveNames === false);
+        const marked = await faceEngine.triggerRescan({ onlyLegacy, preserveNames });
+        res.json({ success: true, marked });
+    } catch (e) {
+        console.error('[server] Error iniciando re-escaneo facial:', e.message);
+        res.status(500).json({ error: 'No se pudo iniciar el re-escaneo facial' });
+    }
+});
+
 app.get('/api/photos/unscanned', (req, res) => {
     const limit = Math.min(200, parseInt(req.query.limit, 10) || 50);
     const pending = [];
@@ -619,78 +770,64 @@ app.post('/api/photos/:id/faces', (req, res) => {
     const { faces } = req.body || {};
     if (!Array.isArray(faces)) return res.status(400).json({ error: 'faces debe ser un array' });
 
+    // Limpiar recortes de caras anteriores antes de reemplazarlos
+    const oldFaces = db.getFacesForPhoto(photoId);
+    oldFaces.forEach(old => {
+        fs.promises.unlink(faceCachePath(old.id)).catch(() => {});
+    });
+
     db.clearFacesForPhoto(photoId);
+    let registered = 0;
+    const ts = Date.now();
     faces.forEach((f, i) => {
-        if (!f || !f.box || !Array.isArray(f.descriptor) || f.descriptor.length !== 128) return;
-        db.addFace({
-            id: `${photoId}_f${i}_${Date.now()}`,
+        if (!f || !f.box || !Array.isArray(f.descriptor)) return;
+        const dim = f.descriptor.length;
+        if (dim !== 128 && dim !== 512) return;
+        const emb = Float32Array.from(f.descriptor);
+        const added = db.addFace({
+            id: `${photoId}_f${i}_${ts}`,
             photoId,
             photoPath: photo.path,
             box: f.box,
-            descriptor: f.descriptor,
             clusterId: null,
-            name: null
-        });
+            name: null,
+            dim,
+            modelVersion: dim === 512 ? 'onnx_v2' : 'faceapi_v1',
+            quality: typeof f.quality === 'number' ? f.quality : 0.6
+        }, emb);
+        if (added) registered++;
     });
     db.setPhotoFacesScanned(photoId, true);
-    res.json({ success: true, facesRegistered: faces.length });
+    res.json({ success: true, facesRegistered: registered });
 });
 
 app.get('/api/people', (req, res) => {
-    const groups = {};
-    const sums = {}; // clusterId -> { sum: Float64Array(128), count } para el centroide (rostro promedio)
-    db.faces.forEach(f => {
-        if (!f.clusterId) return;
-        if (!groups[f.clusterId]) {
-            groups[f.clusterId] = { id: f.clusterId, name: db.getClusterName(f.clusterId) || 'Sin nombre', facesCount: 0, coverFace: f };
-            sums[f.clusterId] = { sum: new Float64Array(128), count: 0 };
-        }
-        groups[f.clusterId].facesCount++;
-        if (Array.isArray(f.descriptor) && f.descriptor.length === 128) {
-            const s = sums[f.clusterId], d = f.descriptor;
-            for (let k = 0; k < 128; k++) s.sum[k] += d[k];
-            s.count++;
-        }
-    });
+    // v2.3.4 / v2.4.0: orden por PARECIDO (coseno 512-d en ONNX, Euclidiano en legacy 128-d)
+    res.json(faceClustering.getOrderedPeople());
+});
 
-    const list = Object.values(groups);
-
-    // Orden por PARECIDO — se ordena la lista con una "cadena del vecino más cercano" sobre el
-    // centroide (rostro promedio) de cada persona, arrancando por la persona con más fotos. Así
-    // quedan una al lado de la otra las personas que la IA ve parecidas —que suelen ser la MISMA
-    // persona partida en varios grupos—, y es mucho más fácil encontrarlas y unirlas a mano.
-    const MAX_FOR_SIMILARITY = 2500; // arriba de esto el orden O(k²) sería lento: se ordena por cantidad
-    const withCentroid = list.filter(g => sums[g.id].count > 0);
-    if (withCentroid.length >= 3 && list.length <= MAX_FOR_SIMILARITY) {
-        const cent = {};
-        for (const g of withCentroid) {
-            const s = sums[g.id], c = new Float64Array(128);
-            for (let k = 0; k < 128; k++) c[k] = s.sum[k] / s.count;
-            cent[g.id] = c;
-        }
-        function dist(a, b) { let s = 0; for (let k = 0; k < 128; k++) { const d = a[k] - b[k]; s += d * d; } return s; }
-
-        const remaining = new Set(withCentroid.map(g => g.id));
-        let startId = withCentroid[0].id;
-        for (const g of withCentroid) if (g.facesCount > groups[startId].facesCount) startId = g.id;
-
-        const ordered = [];
-        let currentId = startId;
-        while (currentId) {
-            ordered.push(groups[currentId]);
-            remaining.delete(currentId);
-            let nextId = null, nd = Infinity;
-            const cc = cent[currentId];
-            for (const id of remaining) { const d = dist(cc, cent[id]); if (d < nd) { nd = d; nextId = id; } }
-            currentId = nextId;
-        }
-        // Las poquísimas personas sin descriptor válido van al final, por cantidad de fotos.
-        const noCentroid = list.filter(g => sums[g.id].count === 0).sort((a, b) => b.facesCount - a.facesCount);
-        return res.json([...ordered, ...noCentroid]);
+app.get('/api/people/suggestions', (req, res) => {
+    try {
+        const limit = Math.min(25, Math.max(1, parseInt(req.query.limit, 10) || 8));
+        res.json(faceClustering.getMergeSuggestions(limit));
+    } catch (e) {
+        console.error('[server] Error calculando sugerencias de personas:', e.message);
+        res.status(500).json({ error: 'Error calculando sugerencias' });
     }
+});
 
-    // Fallback (biblioteca enorme o muy pocas personas): por cantidad de fotos, como antes.
-    res.json(list.sort((a, b) => b.facesCount - a.facesCount));
+app.post('/api/people/not-same', async (req, res) => {
+    const { clusterIdA, clusterIdB } = req.body || {};
+    if (!clusterIdA || !clusterIdB || clusterIdA === clusterIdB) {
+        return res.status(400).json({ error: 'Se requieren clusterIdA y clusterIdB distintos' });
+    }
+    const added = await db.addCannotLink(clusterIdA, clusterIdB);
+    res.json({ success: true, added });
+});
+
+app.get('/api/people/:id', (req, res) => {
+    const id = req.params.id;
+    res.json({ id, name: db.getClusterName(id) || 'Sin nombre' });
 });
 
 app.post('/api/people/:id/name', async (req, res) => {
@@ -698,6 +835,28 @@ app.post('/api/people/:id/name', async (req, res) => {
     if (!name || !String(name).trim()) return res.status(400).json({ error: 'Nombre requerido' });
     await db.updateClusterName(req.params.id, String(name).trim());
     res.json({ success: true });
+});
+
+app.post('/api/people/:id/remove-photos', async (req, res) => {
+    const clusterId = req.params.id;
+    const { photoIds } = req.body || {};
+    if (!Array.isArray(photoIds) || photoIds.length === 0) {
+        return res.status(400).json({ error: 'photoIds debe ser un array no vacío' });
+    }
+    const pidSet = new Set(photoIds);
+    const faceIds = db.faces
+        .filter(f => f.clusterId === clusterId && pidSet.has(f.photoId))
+        .map(f => f.id);
+    const result = await db.removeFacesFromCluster(clusterId, faceIds);
+    res.json({ success: true, ...result });
+});
+
+app.post('/api/faces/:faceId/unassign', async (req, res) => {
+    const face = db.getFaceById(req.params.faceId);
+    if (!face) return res.status(404).json({ error: 'Cara no encontrada' });
+    if (!face.clusterId) return res.json({ success: true, removed: 0, newClusterId: null });
+    const result = await db.removeFacesFromCluster(face.clusterId, [face.id]);
+    res.json({ success: true, ...result });
 });
 
 app.post('/api/people/merge', async (req, res) => {
@@ -719,31 +878,21 @@ app.post('/api/people/merge', async (req, res) => {
     });
 
     let targetClusterId = sortedClusters.length > 0 ? sortedClusters[0].id : clusterIds[0];
-    let targetName = sortedClusters.length > 0 ? sortedClusters[0].name : 'Sin nombre';
+    let targetName = (sortedClusters.length > 0 && sortedClusters[0].name && sortedClusters[0].name !== 'Sin nombre')
+        ? sortedClusters[0].name
+        : null;
 
-    if (targetName === 'Sin nombre') {
+    if (!targetName) {
         const namedFace = db.faces.find(f => clusterIds.includes(f.clusterId) && f.name && f.name !== 'Sin nombre');
         if (namedFace) targetName = namedFace.name;
     }
 
-    if (targetName !== 'Sin nombre') {
-        let dbTarget = db.clusters.find(c => c.id === targetClusterId);
-        if (!dbTarget) db.clusters.push({ id: targetClusterId, name: targetName });
-        else dbTarget.name = targetName;
-    }
+    await db.mergeClusters(clusterIds, targetClusterId, targetName);
 
-    db.faces.forEach(f => {
-        if (clusterIds.includes(f.clusterId)) {
-            f.clusterId = targetClusterId;
-            f.name = targetName;
-        }
-    });
-
-    db.clusters = db.clusters.filter(c => !clusterIds.includes(c.id) || c.id === targetClusterId);
-    await db.saveAll();
-
-    res.json({ success: true, targetClusterId, targetName });
+    res.json({ success: true, targetClusterId, targetName: targetName || 'Sin nombre' });
 });
+
+const faceThumbInProgress = new Map();
 
 app.get('/api/face-image/:faceId', async (req, res) => {
     const face = db.getFaceById(req.params.faceId);
@@ -757,30 +906,52 @@ app.get('/api/face-image/:faceId', async (req, res) => {
         return streamFile(req, res, cachePath);
     }
 
-    try {
-        const metadata = await sharp(photo.path).metadata();
+    const generateCrop = async () => {
+        const metadata = await sharp(photo.path, { failOn: 'none' }).metadata();
         const { width: w, height: h } = displayDimensions(metadata.width, metadata.height, metadata.orientation);
         if (!photo.width || !photo.height) db.updatePhotoDimensions(photo.id, w, h);
 
         const bx = Math.max(0, Math.floor(face.box.x * w));
         const by = Math.max(0, Math.floor(face.box.y * h));
-        const bw = Math.min(w - bx, Math.floor(face.box.width * w));
-        const bh = Math.min(h - by, Math.floor(face.box.height * h));
+        const bw = Math.max(1, Math.min(w - Math.min(bx, Math.max(0, w - 1)), Math.floor(face.box.width * w)));
+        const bh = Math.max(1, Math.min(h - Math.min(by, Math.max(0, h - 1)), Math.floor(face.box.height * h)));
 
         const mx = Math.floor(bw * 0.25), my = Math.floor(bh * 0.25);
-        const cx = Math.max(0, bx - mx), cy = Math.max(0, by - my);
-        const cw = Math.min(w - cx, bw + mx * 2), ch = Math.min(h - cy, bh + my * 2);
+        const cx = Math.min(Math.max(0, bx - mx), Math.max(0, w - 1));
+        const cy = Math.min(Math.max(0, by - my), Math.max(0, h - 1));
+        const cw = Math.max(1, Math.min(w - cx, bw + mx * 2));
+        const ch = Math.max(1, Math.min(h - cy, bh + my * 2));
 
-        await sharp(photo.path)
-            .rotate() // auto-orientar ANTES de recortar: face.box está normalizado en el
-                      // espacio de la imagen ya orientada correctamente (así es como se
-                      // detectó en el navegador), así que hay que recortar sobre esa misma
-                      // orientación o el recorte queda desplazado en fotos verticales.
-            .extract({ left: cx, top: cy, width: Math.max(1, cw), height: Math.max(1, ch) })
-            .resize(120, 120)
-            .jpeg({ quality: 88 })
-            .toFile(cachePath);
+        // Si la imagen tiene rotación EXIF (>1), materializar la rotación en un buffer primero:
+        // en algunos pipelines de libvips, encadenar .rotate().extract() aplica extract ANTES de rotar.
+        if (metadata.orientation && metadata.orientation > 1) {
+            const oriented = await sharp(photo.path, { failOn: 'none' }).rotate().toBuffer();
+            await sharp(oriented)
+                .extract({ left: cx, top: cy, width: cw, height: ch })
+                .resize(120, 120)
+                .jpeg({ quality: 88 })
+                .toFile(cachePath);
+        } else {
+            await sharp(photo.path, { failOn: 'none' })
+                .extract({ left: cx, top: cy, width: cw, height: ch })
+                .resize(120, 120)
+                .jpeg({ quality: 88 })
+                .toFile(cachePath);
+        }
+    };
 
+    try {
+        if (faceThumbInProgress.has(face.id)) {
+            await faceThumbInProgress.get(face.id);
+        } else {
+            const p = generateCrop();
+            faceThumbInProgress.set(face.id, p);
+            try {
+                await p;
+            } finally {
+                faceThumbInProgress.delete(face.id);
+            }
+        }
         res.setHeader('Cache-Control', 'public, max-age=31536000');
         streamFile(req, res, cachePath);
     } catch (e) {
@@ -791,100 +962,9 @@ app.get('/api/face-image/:faceId', async (req, res) => {
 
 app.post('/api/faces/cluster', async (req, res) => {
     try {
-        const validFaces = db.faces.filter(f => Array.isArray(f.descriptor) && f.descriptor.length === 128);
-        if (validFaces.length === 0) return res.json({ success: true, totalClusters: 0 });
-
-        const eps = db.config.clusterThreshold !== undefined ? parseFloat(db.config.clusterThreshold) : 0.44;
-        const epsSq = eps * eps;
-
-        function distSq(d1, d2) {
-            let s = 0;
-            for (let i = 0; i < 128; i++) {
-                const d = d1[i] - d2[i];
-                s += d * d;
-            }
-            return s;
-        }
-
-        // IMPORTANTE (arreglo v2.3.3) — Este reagrupado SOLO ubica las caras que todavía no
-        // tienen grupo (las recién escaneadas). NUNCA cambia el clusterId de una cara ya
-        // asignada. Antes se recalculaban TODOS los grupos desde cero en cada lote de escaneo,
-        // y eso PISABA las uniones hechas a mano ("juntar personas" / מיזוג אנשים): si el
-        // algoritmo no consideraba dos rostros lo bastante parecidos, los volvía a separar y,
-        // por el remapeo uno-a-uno de ids, solo una parte quedaba en la persona original y el
-        // resto se convertía en personas nuevas. Es decir: "cada varios merges se deshacían los
-        // anteriores". Ahora las asignaciones —y por lo tanto las uniones manuales y los
-        // nombres— son PERMANENTES. Las caras nuevas se agregan al grupo existente más cercano
-        // (dentro del umbral) o forman un grupo nuevo si no encajan. Además es más rápido: en
-        // cada lote solo procesa lo nuevo, no vuelve a recorrer toda la biblioteca.
-        const unassigned = validFaces.filter(f => !f.clusterId);
-
-        // Centroides de los grupos EXISTENTES, a partir de las caras ya asignadas. Estos grupos
-        // quedan "congelados": ni su id ni sus miembros actuales se tocan.
-        const clusterById = new Map();
-        for (const f of validFaces) {
-            if (!f.clusterId) continue;
-            let cl = clusterById.get(f.clusterId);
-            if (!cl) {
-                cl = { id: f.clusterId, descriptorSum: new Float64Array(128), count: 0, name: db.getClusterName(f.clusterId) || f.name || null, photoIds: new Set() };
-                clusterById.set(f.clusterId, cl);
-            }
-            const d = f.descriptor;
-            for (let k = 0; k < 128; k++) cl.descriptorSum[k] += d[k];
-            cl.count++;
-            cl.photoIds.add(f.photoId);
-        }
-
-        const clusters = Array.from(clusterById.values());
-        // Se reutiliza este buffer en cada comparación cara-cluster en vez de crear un
-        // Float32Array(128) nuevo cada vez (menos presión sobre el recolector de basura).
-        const centroidScratch = new Float32Array(128);
-        let newClusterCounter = 0;
-
-        for (let i = 0; i < unassigned.length; i++) {
-            const face = unassigned[i];
-            const desc = face.descriptor;
-            const photoId = face.photoId;
-            const faceName = face.name || null;
-
-            let best = null;
-            let minDistance = Infinity;
-            for (let c = 0; c < clusters.length; c++) {
-                const cluster = clusters[c];
-                if (cluster.photoIds.has(photoId)) continue; // dos caras de la misma foto no van al mismo grupo
-                if (faceName && cluster.name && faceName.trim().toLowerCase() !== cluster.name.trim().toLowerCase()) continue;
-
-                for (let k = 0; k < 128; k++) centroidScratch[k] = cluster.descriptorSum[k] / cluster.count;
-
-                const d = distSq(desc, centroidScratch);
-                if (d < minDistance) { minDistance = d; best = cluster; }
-            }
-
-            if (best && minDistance < epsSq) {
-                for (let k = 0; k < 128; k++) best.descriptorSum[k] += desc[k];
-                best.count++;
-                best.photoIds.add(photoId);
-                face.clusterId = best.id;
-                if (best.name) face.name = best.name;
-            } else {
-                newClusterCounter++;
-                const newId = `person_${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${newClusterCounter}`;
-                const cluster = { id: newId, descriptorSum: new Float64Array(128), count: 1, name: faceName, photoIds: new Set([photoId]) };
-                for (let k = 0; k < 128; k++) cluster.descriptorSum[k] = desc[k];
-                clusters.push(cluster);
-                face.clusterId = newId;
-                if (faceName && !db.clusters.find(c => c.id === newId)) db.clusters.push({ id: newId, name: faceName });
-            }
-
-            // Respiro periódico: el bucle es O(caras nuevas × personas); sin esto el servidor
-            // podría dejar de responder a otras peticiones mientras dura un lote grande.
-            if (i % 250 === 0) await new Promise(resolve => setImmediate(resolve));
-        }
-
-        await db.saveAll();
-
-        const activeClusterIds = new Set(validFaces.map(f => f.clusterId).filter(Boolean));
-        res.json({ success: true, totalClusters: activeClusterIds.size });
+        // v2.3.3 / v2.4.0: clustering incremental 2-etapas serializado (preserva merges manuales)
+        const result = await runSerializedClustering();
+        res.json(result);
     } catch (e) {
         console.error('Error en clustering de caras:', e.message);
         res.status(500).json({ error: 'Error al agrupar caras' });
@@ -893,8 +973,26 @@ app.post('/api/faces/cluster', async (req, res) => {
 
 // --- Auto-updater variables and routes ---
 let updateStatus = { status: 'idle', progress: 0, error: null };
+const ALLOWED_UPDATE_HOSTS = new Set([
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'github-releases.githubusercontent.com'
+]);
 
-function downloadFile(url, destPath, onProgress, onSuccess, onError) {
+function isAllowedUpdateUrl(rawUrl) {
+    try {
+        const u = new URL(rawUrl);
+        return u.protocol === 'https:' && ALLOWED_UPDATE_HOSTS.has(u.hostname);
+    } catch (e) {
+        return false;
+    }
+}
+
+function downloadFile(url, destPath, onProgress, onSuccess, onError, redirectsLeft = 5) {
+    if (!isAllowedUpdateUrl(url)) {
+        return onError(new Error('URL de actualización no permitida'));
+    }
     const parsedUrl = new URL(url);
     const options = {
         hostname: parsedUrl.hostname,
@@ -907,39 +1005,54 @@ function downloadFile(url, destPath, onProgress, onSuccess, onError) {
         rejectUnauthorized: false // Techloq bypass
     };
 
+    let finished = false;
+    const fail = (err) => {
+        if (finished) return;
+        finished = true;
+        fs.unlink(destPath, () => {});
+        onError(err);
+    };
+
     const request = https.get(options, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            return downloadFile(res.headers.location, destPath, onProgress, onSuccess, onError);
+            res.resume();
+            if (redirectsLeft <= 0) return fail(new Error('Demasiadas redirecciones'));
+            const nextUrl = new URL(res.headers.location, url).toString();
+            return downloadFile(nextUrl, destPath, onProgress, onSuccess, onError, redirectsLeft - 1);
         }
         if (res.statusCode !== 200) {
-            return onError(new Error(`GitHub server returned status code ${res.statusCode}`));
+            res.resume();
+            return fail(new Error(`GitHub server returned status code ${res.statusCode}`));
         }
 
         const totalBytes = parseInt(res.headers['content-length'], 10) || 0;
         let downloadedBytes = 0;
         const fileStream = fs.createWriteStream(destPath);
-        
-        res.pipe(fileStream);
 
+        res.on('error', fail);
+        fileStream.on('error', fail);
         res.on('data', (chunk) => {
             downloadedBytes += chunk.length;
             if (totalBytes > 0 && onProgress) {
                 onProgress(downloadedBytes / totalBytes);
             }
         });
-
         fileStream.on('finish', () => {
-            fileStream.close();
-            onSuccess();
+            fileStream.close((closeErr) => {
+                if (closeErr) return fail(closeErr);
+                if (finished) return;
+                finished = true;
+                onSuccess();
+            });
         });
 
-        fileStream.on('error', (err) => {
-            fs.unlink(destPath, () => {});
-            onError(err);
-        });
+        res.pipe(fileStream);
     });
 
-    request.on('error', onError);
+    request.setTimeout(30000, () => {
+        request.destroy(new Error('Tiempo de espera agotado descargando actualización'));
+    });
+    request.on('error', fail);
     request.end();
 }
 
@@ -957,11 +1070,7 @@ function isNewerVersion(latest, current) {
 }
 
 app.get('/api/check-update', (req, res) => {
-    let currentVersion = '2.2.0';
-    try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
-        if (pkg && pkg.version) currentVersion = pkg.version;
-    } catch (e) {}
+    const currentVersion = APP_VERSION;
 
     const options = {
         hostname: 'api.github.com',
@@ -982,9 +1091,9 @@ app.get('/api/check-update', (req, res) => {
                 try {
                     const release = JSON.parse(data);
                     const rawTag = release.tag_name || '';
-                    const latestVersion = rawTag.replace(/^v/, '');
+                    const latestVersion = rawTag.replace(/^v\.?/i, '');
                     const hasUpdate = isNewerVersion(latestVersion, currentVersion);
-                    
+
                     let downloadUrl = null;
                     if (release.assets && Array.isArray(release.assets)) {
                         const exeAsset = release.assets.find(a => a.name && a.name.toLowerCase().endsWith('.exe'));
@@ -1019,9 +1128,12 @@ app.get('/api/check-update', (req, res) => {
         });
     });
 
+    request.setTimeout(15000, () => {
+        request.destroy(new Error('Tiempo de espera agotado consultando GitHub'));
+    });
     request.on('error', (err) => {
         console.error('[server] Error consultando actualizaciones en GitHub:', err.message);
-        res.status(500).json({ error: err.message });
+        if (!res.headersSent) res.status(500).json({ error: err.message });
     });
 
     request.end();
@@ -1036,13 +1148,16 @@ app.post('/api/update/start', (req, res) => {
     if (!downloadUrl) {
         return res.status(400).json({ error: 'Falta la URL de descarga' });
     }
+    if (!isAllowedUpdateUrl(downloadUrl)) {
+        return res.status(400).json({ error: 'URL de descarga no permitida' });
+    }
 
     if (updateStatus.status === 'downloading') {
         return res.json({ success: true, message: 'Descarga ya en curso' });
     }
 
     updateStatus = { status: 'downloading', progress: 0, error: null };
-    
+
     const os = require('os');
     const tempDest = path.join(os.tmpdir(), `LocalPhotosSetup_vLatest.exe`);
 
@@ -1064,6 +1179,11 @@ app.post('/api/update/start', (req, res) => {
                     const child = spawn(tempDest, [], {
                         detached: true,
                         stdio: 'ignore'
+                    });
+                    child.on('error', (err) => {
+                        console.error('[server] Error al iniciar instalador:', err.message);
+                        updateStatus.status = 'error';
+                        updateStatus.error = err.message;
                     });
                     child.unref();
 
@@ -1097,16 +1217,25 @@ app.post('/api/update/start', (req, res) => {
     res.json({ success: true, message: 'Descarga de actualización iniciada' });
 });
 
+// Middleware de manejo de errores (JSON mal formado, errores inesperados)
+app.use((err, req, res, _next) => {
+    if (err && err.type === 'entity.parse.failed') {
+        return res.status(400).json({ error: 'JSON inválido' });
+    }
+    console.error('[server] Error no manejado:', err && err.message ? err.message : err);
+    if (!res.headersSent) res.status(500).json({ error: 'Error interno del servidor' });
+});
+
 // ============================== Tareas de fondo ==============================
 
 async function populateMissingDimensions() {
-    const pending = db.photos.filter(p => !p.isVideo && (!p.width || !p.height) && fs.existsSync(p.path));
+    const pending = db.photos.filter(p => !p.trashedAt && !p.isVideo && (!p.width || !p.height) && fs.existsSync(p.path));
     if (pending.length === 0) return;
 
     console.log(`[server] Completando dimensiones faltantes de ${pending.length} foto(s)...`);
     let count = 0;
     await mapWithConcurrency(pending, 6, async (photo) => {
-        const metadata = await sharp(photo.path).metadata();
+        const metadata = await sharp(photo.path, { failOn: 'none' }).metadata();
         const { width, height } = displayDimensions(metadata.width, metadata.height, metadata.orientation);
         db.updatePhotoDimensions(photo.id, width, height);
         count++;
@@ -1114,18 +1243,14 @@ async function populateMissingDimensions() {
     console.log(`[server] Completado: dimensiones de ${count} foto(s) actualizadas.`);
 }
 
-app.listen(PORT, () => {
-    console.log('======================================================');
-    console.log('   Servidor LocalPhotos corriendo con éxito!');
-    console.log(`   Accede en tu navegador: http://localhost:${PORT}`);
-    console.log('======================================================');
-
+function startBackgroundTasks() {
     populateMissingDimensions().catch(err => console.error('[server] Error poblando dimensiones:', err.message));
 
     mediaActions.purgeExpiredTrash().catch(err => console.error('[server] Error purgando la papelera:', err.message));
-    setInterval(() => {
+    const purgeTimer = setInterval(() => {
         mediaActions.purgeExpiredTrash().catch(err => console.error('[server] Error purgando la papelera:', err.message));
     }, 24 * 60 * 60 * 1000);
+    if (typeof purgeTimer.unref === 'function') purgeTimer.unref();
 
     // Escaneo al abrir: SOLO si el usuario lo activó explícitamente (scanOnStartup).
     // Por defecto está apagado, así la app abre al instante usando el índice ya
@@ -1133,8 +1258,54 @@ app.listen(PORT, () => {
     // nuevas se suman con el botón "Guardar y escanear" o activando esta opción.
     if (db.config.scanOnStartup && db.config.folders.length > 0 && !scanner.getIsScanning()) {
         console.log('[server] scanOnStartup activo: iniciando escaneo automático...');
-        scanner.startScan().catch(err => console.error('[server] Error en escaneo automático:', err.message));
+        scanner.startScan()
+            .catch(err => console.error('[server] Error en escaneo automático:', err.message))
+            .finally(() => faceEngine.wake());
     } else {
         console.log('[server] Escaneo al abrir desactivado (scanOnStartup=false): usando el índice guardado.');
     }
+
+    // Iniciar el motor facial ONNX en segundo plano (con auto-pausa e idle shutdown)
+    faceEngine.start();
+}
+
+const isElectron = Boolean(process.versions && process.versions.electron);
+
+const serverReady = new Promise((resolve, reject) => {
+    function listenOn(portToTry, allowFallback) {
+        const srv = app.listen(portToTry, '127.0.0.1', () => {
+            const addr = srv.address();
+            const boundPort = (addr && typeof addr === 'object') ? addr.port : portToTry;
+            console.log('======================================================');
+            console.log('   Servidor LocalPhotos corriendo con éxito!');
+            console.log(`   Accede en tu navegador: http://127.0.0.1:${boundPort}`);
+            console.log('======================================================');
+            startBackgroundTasks();
+            resolve({ port: boundPort, server: srv });
+        });
+        srv.on('error', (err) => {
+            if (err && err.code === 'EADDRINUSE' && allowFallback) {
+                console.warn(`[server] El puerto ${portToTry} está ocupado; usando un puerto libre automático...`);
+                listenOn(0, false);
+                return;
+            }
+            console.error(`[server] No se pudo iniciar el servidor en el puerto ${portToTry}:`, err.message);
+            if (require.main === module) process.exit(1);
+            reject(err);
+        });
+    }
+    listenOn(PORT, isElectron);
 });
+
+async function gracefulShutdown(signal) {
+    console.log(`[server] Recibido ${signal}, guardando base de datos antes de salir...`);
+    try { faceEngine.shutdown(); } catch (e) {}
+    try {
+        await db.saveAll();
+    } catch (e) {}
+    process.exit(0);
+}
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
+module.exports = { app, serverReady, faceEngine };

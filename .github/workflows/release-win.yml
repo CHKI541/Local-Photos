@@ -1,0 +1,87 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g., v2.4.0)'
+        required: true
+        default: 'v2.4.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download and verify ONNX models
+        run: npm run download-models
+
+      - name: Verify required Windows binaries and models
+        shell: pwsh
+        run: |
+          $required = @(
+            'models/scrfd_2.5g_kps.onnx',
+            'models/edgeface_xs_gamma_06.onnx',
+            'node_modules/ffmpeg-static/ffmpeg.exe',
+            'node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime.dll',
+            'node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node'
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) {
+              Write-Error "Missing required file: $f"
+              exit 1
+            }
+            $size = [math]::Round((Get-Item $f).Length / 1MB, 2)
+            Write-Host "OK: $f ($size MB)"
+          }
+
+      - name: Build Windows NSIS installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win --publish never
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          Write-Host "Publishing release for tag: $tag"
+
+          $exeFiles = Get-ChildItem -Path 'dist' -Filter '*.exe' -File | Where-Object { $_.Name -notmatch 'blockmap|temp' }
+          if (-not $exeFiles -or $exeFiles.Count -eq 0) {
+            Write-Error "No .exe installer found in dist/"
+            Get-ChildItem -Path 'dist' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Name }
+            exit 1
+          }
+          $exe = $exeFiles[0].FullName
+          $exeSize = [math]::Round($exeFiles[0].Length / 1MB, 2)
+          Write-Host "Found installer: $exe ($exeSize MB)"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists, uploading installer with --clobber..."
+            gh release upload $tag $exe --clobber
+          } else {
+            Write-Host "Creating new release $tag..."
+            gh release create $tag $exe --title "Local Photos $tag" --generate-notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

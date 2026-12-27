@@ -31,6 +31,7 @@ function captureVideoThumbnail(photoId) {
 
         function cleanup() {
             clearTimeout(timeoutId);
+            video.onerror = null;
             video.removeAttribute('src');
             try { video.load(); } catch (e) { /* no crítico */ }
         }
@@ -42,18 +43,7 @@ function captureVideoThumbnail(photoId) {
             action();
         }
 
-        video.addEventListener('loadedmetadata', () => {
-            if (settled) return;
-            const dur = video.duration;
-            const seekTime = isFinite(dur) && dur > 0.3 ? Math.min(dur * 0.1, dur - 0.1) : 0;
-            try {
-                video.currentTime = Math.max(0, seekTime);
-            } catch (e) {
-                finish(() => reject(e));
-            }
-        });
-
-        video.addEventListener('seeked', () => {
+        function captureFrame() {
             finish(() => {
                 try {
                     let w = video.videoWidth, h = video.videoHeight;
@@ -77,7 +67,25 @@ function captureVideoThumbnail(photoId) {
                     reject(e);
                 }
             });
+        }
+
+        video.addEventListener('loadedmetadata', () => {
+            if (settled) return;
+            const dur = video.duration;
+            const seekTime = isFinite(dur) && dur > 0.3 ? Math.min(dur * 0.1, dur - 0.1) : 0;
+            if (seekTime <= 0) {
+                if (video.readyState >= 2) captureFrame();
+                else video.addEventListener('loadeddata', () => captureFrame(), { once: true });
+                return;
+            }
+            try {
+                video.currentTime = seekTime;
+            } catch (e) {
+                finish(() => reject(e));
+            }
         });
+
+        video.addEventListener('seeked', () => captureFrame());
 
         video.addEventListener('error', () => {
             finish(() => reject(new Error('El navegador no pudo decodificar este video')));

@@ -1,5 +1,5 @@
 @echo off
-title Google Fotos Local
+title Local Photos
 cd /d "%~dp0"
 
 if not exist "node_modules" (

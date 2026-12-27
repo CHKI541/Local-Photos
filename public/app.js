@@ -231,6 +231,7 @@ function renderGroupedGrid(container, photos, options) {
             options.emptyTitle || t('empty_generic_title'),
             options.emptyText || ''
         );
+        if (typeof options.afterRender === 'function') options.afterRender([]);
         return;
     }
 
@@ -289,10 +290,11 @@ function toggleSelect(id, element, options, isShift) {
         if (idx1 >= 0 && idx2 >= 0) {
             const start = Math.min(idx1, idx2);
             const end = Math.max(idx1, idx2);
+            const scope = activeGridContainerEl || document;
             for (let i = start; i <= end; i++) {
                 const pid = list[i].id;
                 selectedIds.add(pid);
-                const el = document.querySelector(`.photo-item[data-id="${pid}"]`);
+                const el = scope.querySelector(`.photo-item[data-id="${pid}"]`);
                 if (el) el.classList.add('selected');
             }
             lastSelectedPhotoId = id;
@@ -322,7 +324,10 @@ function clearSelection() {
     document.getElementById('selectionActionBar').style.display = 'none';
     selectionContext = 'normal';
     selectionAlbumId = null;
+    selectionPersonId = null;
 }
+
+let selectionPersonId = null;
 
 function updateSelectionBar(options) {
     options = options || {};
@@ -335,24 +340,34 @@ function updateSelectionBar(options) {
     bar.style.display = 'flex';
     document.getElementById('selectionCountText').textContent = tn('selection_count', selectedIds.size);
 
+    selectionAlbumId = null;
+    selectionPersonId = null;
     if (options.trashView) selectionContext = 'trash';
     else if (options.removeFromAlbumId) { selectionContext = 'album'; selectionAlbumId = options.removeFromAlbumId; }
+    else if (options.removeFromPersonId) { selectionContext = 'person'; selectionPersonId = options.removeFromPersonId; }
     else selectionContext = 'normal';
 
     const isTrash = selectionContext === 'trash';
     const isAlbum = selectionContext === 'album';
+    const isPerson = selectionContext === 'person';
     document.getElementById('btnSelFavorite').style.display = isTrash ? 'none' : 'flex';
+    const btnSelChangeDate = document.getElementById('btnSelChangeDate');
+    if (btnSelChangeDate) btnSelChangeDate.style.display = isTrash ? 'none' : 'flex';
     document.getElementById('btnSelAddAlbum').style.display = isTrash ? 'none' : 'flex';
     document.getElementById('btnSelDownload').style.display = isTrash ? 'none' : 'flex';
     document.getElementById('btnSelTrash').style.display = isTrash ? 'none' : 'flex';
     document.getElementById('btnSelRestore').style.display = isTrash ? 'flex' : 'none';
     document.getElementById('btnSelDeleteForever').style.display = isTrash ? 'flex' : 'none';
     document.getElementById('btnSelRemoveAlbum').style.display = isAlbum ? 'flex' : 'none';
+    const btnSelRemovePerson = document.getElementById('btnSelRemovePerson');
+    if (btnSelRemovePerson) btnSelRemovePerson.style.display = isPerson ? 'flex' : 'none';
 }
 
 function selectedIdsArray() { return Array.from(selectedIds); }
 
 // ============================== Navegación ==============================
+
+let navRequestToken = 0;
 
 const PAGE_ID_MAP = {
     timeline: 'page-timeline',
@@ -371,7 +386,11 @@ const PAGE_ID_MAP = {
 
 function navigateTo(pageName, params) {
     params = params || {};
+    navRequestToken++;
     clearSelection();
+    if (pageName !== 'people' && typeof peopleSelectionMode !== 'undefined' && peopleSelectionMode) {
+        exitPeopleSelectionMode();
+    }
 
     document.querySelectorAll('.app-page').forEach(p => p.classList.remove('active'));
     document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
@@ -443,22 +462,26 @@ function closeMobileSidebar() {
 // ============================== Timeline (Fotos) ==============================
 
 async function loadTimeline() {
+    const reqToken = navRequestToken;
     const container = document.getElementById('timelineContainer');
 
     // Vuelta instantánea: si el timeline ya está renderizado y nada cambió (solo navegaste
     // a otra sección y volviste), NO se recarga — se reutiliza lo que ya está en pantalla.
-    // Antes se volvía a pedir /api/photos y a reconstruir todo, mostrando "Cargando fotos..."
-    // y tardando. `timelineDirty` se pone en true solo cuando algo cambia de verdad
-    // (favoritos, papelera, fecha, escaneo nuevo, densidad, idioma).
+    // Hay que volver a enganchar el IntersectionObserver a los grupos aún sin hidratar,
+    // porque al visitar otra vista renderGroupedGrid desconectó el observer compartido.
     if (!timelineDirty && container.querySelector('.timeline-group')) {
         currentGridPhotos = allPhotos;
         activeGridContainerEl = container;
+        const observer = getGroupObserver();
+        observer.disconnect();
+        container.querySelectorAll('.timeline-group[data-hydrated="0"]').forEach(w => observer.observe(w));
         return;
     }
 
     container.innerHTML = `<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin fa-2x"></i><p>${escapeHtml(t('timeline_loading'))}</p></div>`;
     try {
         const photos = await API.get('/api/photos');
+        if (reqToken !== navRequestToken) return;
         allPhotos = photos;
         timelineDirty = false;
         // La tira de "Recuerdos" se renderiza ANTES de construir la barra lateral de años:
@@ -473,6 +496,7 @@ async function loadTimeline() {
             afterRender: (wrappers) => renderYearNav(wrappers)
         });
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         container.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_timeline_error_title'), e.message);
     }
 }
@@ -729,7 +753,8 @@ function renderMemories(photos) {
     // el "hace X años" también salga en años de ese calendario.
     let matches, yearOf, currentYearVal;
     if (useHebrew) {
-        const todayHeb = hebrewDayMonthKey(new Date());
+        const now = new Date();
+        const todayHeb = hebrewDayMonthKey(new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0)));
         currentYearVal = todayHeb ? parseInt(todayHeb.year, 10) : 0;
         matches = photos.filter(p => {
             if (p.isVideo) return false;
@@ -786,14 +811,17 @@ function renderMemories(photos) {
 // ============================== Favoritos / Videos / Búsqueda / Carpeta ==============================
 
 async function loadSimpleGrid(title, queryParams, gridOptions) {
+    const reqToken = navRequestToken;
     document.getElementById('simpleGridTitle').textContent = title;
     const container = document.getElementById('simpleGridContainer');
     container.innerHTML = '<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin fa-2x"></i></div>';
     const qs = new URLSearchParams(queryParams).toString();
     try {
         const photos = await API.get(`/api/photos?${qs}`);
+        if (reqToken !== navRequestToken) return;
         renderGroupedGrid(container, photos, gridOptions || {});
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         container.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_generic_error_title'), e.message);
     }
 }
@@ -809,12 +837,14 @@ function reloadSimpleGrid() {
 // ============================== Álbumes ==============================
 
 async function loadAlbums() {
+    const reqToken = navRequestToken;
     const userGrid = document.getElementById('userAlbumsGrid');
     const folderGrid = document.getElementById('albumsGrid');
     userGrid.innerHTML = '<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin"></i></div>';
 
     try {
         const albums = await API.get('/api/albums');
+        if (reqToken !== navRequestToken) return;
         if (albums.length === 0) {
             userGrid.innerHTML = renderEmptyState('fa-folder-closed', t('empty_albums_title'), t('empty_albums_text'));
         } else {
@@ -831,15 +861,17 @@ async function loadAlbums() {
             });
         }
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         userGrid.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_albums_error_title'), e.message);
     }
 
     try {
         const photos = await API.get('/api/photos');
+        if (reqToken !== navRequestToken) return;
         const folderMap = new Map();
         photos.forEach(p => {
             const sepIdx = Math.max(p.path.lastIndexOf('/'), p.path.lastIndexOf('\\'));
-            const folder = sepIdx > -1 ? p.path.substring(0, sepIdx) : p.path;
+            const folder = sepIdx > 0 ? p.path.substring(0, sepIdx) : (sepIdx === 0 ? '/' : p.path);
             if (!folderMap.has(folder)) folderMap.set(folder, { path: folder, count: 0, cover: p });
             folderMap.get(folder).count++;
         });
@@ -854,20 +886,26 @@ async function loadAlbums() {
             card.addEventListener('click', () => navigateTo('folder', { folder: card.dataset.folder }));
         });
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         folderGrid.innerHTML = '';
     }
 }
 
 async function loadAlbumDetail(albumId) {
+    const reqToken = navRequestToken;
     currentAlbumId = albumId;
     const container = document.getElementById('albumDetailContainer');
     const titleEl = document.getElementById('albumDetailTitle');
     titleEl.textContent = '';
+    titleEl.dataset.originalName = '';
     container.innerHTML = '<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin"></i></div>';
     try {
-        const album = await API.get(`/api/albums/${albumId}`);
+        const album = await API.get(`/api/albums/${encodeURIComponent(albumId)}`);
+        if (reqToken !== navRequestToken) return;
         titleEl.textContent = album.name;
-        const photos = await API.get(`/api/photos?albumId=${albumId}`);
+        titleEl.dataset.originalName = album.name;
+        const photos = await API.get(`/api/photos?albumId=${encodeURIComponent(albumId)}`);
+        if (reqToken !== navRequestToken) return;
         renderGroupedGrid(container, photos, {
             removeFromAlbumId: albumId,
             emptyIcon: 'fa-folder-open',
@@ -875,14 +913,18 @@ async function loadAlbumDetail(albumId) {
             emptyText: t('empty_album_detail_text')
         });
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         container.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_album_detail_error_title'), e.message);
     }
 }
 
 async function renameCurrentAlbum(newName) {
     if (!currentAlbumId || !newName || !newName.trim()) return;
+    const trimmed = newName.trim();
     try {
-        await API.put(`/api/albums/${currentAlbumId}`, { name: newName.trim() });
+        await API.put(`/api/albums/${encodeURIComponent(currentAlbumId)}`, { name: trimmed });
+        const titleEl = document.getElementById('albumDetailTitle');
+        if (titleEl) titleEl.dataset.originalName = trimmed;
         Toast.success(t('toast_album_renamed'));
     } catch (e) {
         Toast.error(t('toast_album_rename_error', { error: e.message }));
@@ -979,10 +1021,12 @@ async function albumPickerDialog(photoIds) {
 let trashRetentionDaysCache = 30;
 
 async function loadTrash() {
+    const reqToken = navRequestToken;
     const container = document.getElementById('trashGrid');
     container.innerHTML = '<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin fa-2x"></i></div>';
     try {
         const photos = await API.get('/api/photos?view=trash');
+        if (reqToken !== navRequestToken) return;
         renderGroupedGrid(container, photos, {
             grouped: false,
             trashView: true,
@@ -992,6 +1036,7 @@ async function loadTrash() {
             emptyText: ''
         });
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         container.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_trash_error_title'), e.message);
     }
 }
@@ -1003,10 +1048,14 @@ function wireSelectionActionBar() {
 
     document.getElementById('btnSelFavorite').addEventListener('click', async () => {
         const ids = selectedIdsArray();
+        if (ids.length === 0) return;
+        const selectedPhotos = currentGridPhotos.filter(p => ids.includes(p.id));
+        const allFav = selectedPhotos.length > 0 && selectedPhotos.every(p => p.favorite);
+        const action = allFav ? 'unfavorite' : 'favorite';
         clearSelection();
         try {
-            await API.post('/api/photos/batch', { ids, action: 'favorite' });
-            Toast.success(tn('toast_favorited', ids.length));
+            await API.post('/api/photos/batch', { ids, action });
+            Toast.success(tn(allFav ? 'toast_unfavorited' : 'toast_favorited', ids.length));
             refreshActiveView();
         } catch (e) {
             Toast.error(t('toast_favorite_error', { error: e.message }));
@@ -1061,14 +1110,45 @@ function wireSelectionActionBar() {
         }
     });
 
+    const btnSelRemovePerson = document.getElementById('btnSelRemovePerson');
+    if (btnSelRemovePerson) {
+        btnSelRemovePerson.addEventListener('click', async () => {
+            const ids = selectedIdsArray();
+            const personId = selectionPersonId;
+            if (!personId || ids.length === 0) return;
+            const ok = await confirmDialog({
+                title: t('person_remove_confirm_title'),
+                message: t('person_remove_confirm_message'),
+                confirmLabel: t('person_remove_confirm_button'),
+                cancelLabel: t('dialog_cancel'),
+                danger: false
+            });
+            if (!ok) return;
+            clearSelection();
+            try {
+                await API.post(`/api/people/${encodeURIComponent(personId)}/remove-photos`, { photoIds: ids });
+                Toast.success(t('toast_person_face_removed'));
+                refreshActiveView();
+            } catch (e) {
+                Toast.error(t('toast_person_face_remove_error', { error: e.message }));
+            }
+        });
+    }
+
     document.getElementById('btnSelDownload').addEventListener('click', () => {
         const ids = selectedIdsArray();
+        if (ids.length === 0) return;
         if (ids.length > 300) {
             Toast.error(t('toast_download_too_many'));
             return;
         }
         Toast.info(t('toast_download_preparing'));
-        window.location.href = `/api/download/zip?ids=${ids.join(',')}`;
+        const a = document.createElement('a');
+        a.href = `/api/download/zip?ids=${encodeURIComponent(ids.join(','))}`;
+        a.download = '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
     });
 
     document.getElementById('btnSelTrash').addEventListener('click', async () => {
@@ -1137,24 +1217,25 @@ function updateTrashNoticeText() {
 async function updateStorageInfo() {
     try {
         const config = await API.get('/api/config');
+        window.appConfig = Object.assign(window.appConfig || {}, config || {});
         trashRetentionDaysCache = config.trashRetentionDays || 30;
         updateTrashNoticeText();
     } catch (e) {}
 
+    const bar = document.getElementById('storageBar');
+    const text = document.getElementById('storageText');
+    if (!bar || !text) return;
+
     try {
         const info = await API.get('/api/storage');
-        const bar = document.getElementById('storageBar');
-        const text = document.getElementById('storageText');
-        if (bar && text) {
-            if (info.disk && info.disk.totalBytes) {
-                const usedByApp = info.totalBytes;
-                const pct = Math.min(100, (usedByApp / info.disk.totalBytes) * 100);
-                bar.style.width = pct.toFixed(1) + '%';
-                text.textContent = t('storage_indexed_of', { used: formatBytes(usedByApp), free: formatBytes(info.disk.freeBytes), total: formatBytes(info.disk.totalBytes) });
-            } else {
-                bar.style.width = '100%';
-                text.textContent = t('storage_no_disk_info', { count: info.totalPhotos, size: formatBytes(info.totalBytes) });
-            }
+        if (info.disk && info.disk.totalBytes) {
+            const usedByApp = info.totalBytes;
+            const pct = Math.min(100, (usedByApp / info.disk.totalBytes) * 100);
+            bar.style.width = pct.toFixed(1) + '%';
+            text.textContent = t('storage_indexed_of', { used: formatBytes(usedByApp), free: formatBytes(info.disk.freeBytes), total: formatBytes(info.disk.totalBytes) });
+        } else {
+            bar.style.width = '100%';
+            text.textContent = t('storage_no_disk_info', { count: info.totalPhotos, size: formatBytes(info.totalBytes) });
         }
     } catch (e) {}
 }
@@ -1163,14 +1244,128 @@ async function updateStorageInfo() {
 
 let peopleSelectionMode = false;
 let selectedPeopleIds = new Set();
+let currentPeopleSuggestions = [];
+
+function renderPeopleUpgradeBanner(legacyCount) {
+    const banner = document.getElementById('peopleUpgradeBanner');
+    if (!banner) return;
+    if (!legacyCount || legacyCount <= 0) {
+        banner.style.display = 'none';
+        banner.innerHTML = '';
+        return;
+    }
+    banner.style.display = 'flex';
+    banner.innerHTML = `
+        <div class="people-banner-body">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            <span>${escapeHtml(tn('people_upgrade_banner_text', legacyCount))}</span>
+        </div>
+        <button type="button" class="settings-btn-primary" id="btnUpgradeLegacyFaces">
+            ${escapeHtml(t('people_upgrade_banner_button'))}
+        </button>`;
+    const btn = document.getElementById('btnUpgradeLegacyFaces');
+    if (btn) {
+        btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try {
+                const res = await API.post('/api/faces/rescan', { onlyLegacy: true, preserveNames: true });
+                Toast.success(tn('toast_face_rescan_started', res.marked || legacyCount));
+                banner.style.display = 'none';
+                if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
+            } catch (e) {
+                btn.disabled = false;
+                Toast.error(t('toast_face_rescan_error', { error: e.message }));
+            }
+        });
+    }
+}
+
+function renderPeopleSuggestionsBanner() {
+    const banner = document.getElementById('peopleSuggestionsBanner');
+    if (!banner) return;
+    if (!Array.isArray(currentPeopleSuggestions) || currentPeopleSuggestions.length === 0) {
+        banner.style.display = 'none';
+        banner.innerHTML = '';
+        return;
+    }
+    const s = currentPeopleSuggestions[0];
+    const nameA = s.clusterA.name === 'Sin nombre' ? t('unnamed_person') : s.clusterA.name;
+    const nameB = s.clusterB.name === 'Sin nombre' ? t('unnamed_person') : s.clusterB.name;
+    banner.style.display = 'flex';
+    banner.innerHTML = `
+        <div class="suggestion-avatars">
+            <img src="/api/face-image/${escapeHtml(s.clusterA.coverFaceId)}" alt="${escapeHtml(nameA)}">
+            <span class="suggestion-plus"><i class="fa-solid fa-question"></i></span>
+            <img src="/api/face-image/${escapeHtml(s.clusterB.coverFaceId)}" alt="${escapeHtml(nameB)}">
+        </div>
+        <div class="suggestion-info">
+            <div class="suggestion-title">${escapeHtml(t('people_suggestion_title'))}</div>
+            <div class="suggestion-subtitle">
+                ${escapeHtml(nameA)} (${s.clusterA.facesCount}) · ${escapeHtml(nameB)} (${s.clusterB.facesCount})
+                ${currentPeopleSuggestions.length > 1 ? `<span class="suggestion-counter">1 / ${currentPeopleSuggestions.length}</span>` : ''}
+            </div>
+        </div>
+        <div class="suggestion-actions">
+            <button type="button" class="settings-btn-primary" id="btnSuggestionYes">
+                <i class="fa-solid fa-check"></i> ${escapeHtml(t('people_suggestion_yes'))}
+            </button>
+            <button type="button" class="storage-btn storage-btn-inline" id="btnSuggestionNo">
+                <i class="fa-solid fa-xmark"></i> ${escapeHtml(t('people_suggestion_no'))}
+            </button>
+        </div>`;
+
+    const yesBtn = document.getElementById('btnSuggestionYes');
+    const noBtn = document.getElementById('btnSuggestionNo');
+    if (yesBtn) {
+        yesBtn.addEventListener('click', async () => {
+            yesBtn.disabled = true;
+            if (noBtn) noBtn.disabled = true;
+            try {
+                await API.post('/api/people/merge', { clusterIds: [s.clusterA.id, s.clusterB.id] });
+                Toast.success(t('toast_merge_success'));
+                loadPeople();
+            } catch (e) {
+                Toast.error(t('toast_merge_error', { error: e.message }));
+                yesBtn.disabled = false;
+                if (noBtn) noBtn.disabled = false;
+            }
+        });
+    }
+    if (noBtn) {
+        noBtn.addEventListener('click', async () => {
+            noBtn.disabled = true;
+            if (yesBtn) yesBtn.disabled = true;
+            try {
+                await API.post('/api/people/not-same', { clusterIdA: s.clusterA.id, clusterIdB: s.clusterB.id });
+                currentPeopleSuggestions.shift();
+                renderPeopleSuggestionsBanner();
+            } catch (e) {
+                Toast.error(e.message || String(e));
+                noBtn.disabled = false;
+                if (yesBtn) yesBtn.disabled = false;
+            }
+        });
+    }
+}
 
 async function loadPeople() {
+    const reqToken = navRequestToken;
     const grid = document.getElementById('peopleGrid');
     grid.innerHTML = '<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin fa-2x"></i></div>';
     exitPeopleSelectionMode();
 
     try {
-        const people = await API.get('/api/people');
+        const [people, suggestions, faceStatus] = await Promise.all([
+            API.get('/api/people'),
+            API.get('/api/people/suggestions').catch(() => []),
+            API.get('/api/faces/status').catch(() => null)
+        ]);
+        if (reqToken !== navRequestToken) return;
+
+        renderPeopleUpgradeBanner(faceStatus && faceStatus.engine === 'onnx' && faceStatus.legacyCount > 0 ? faceStatus.legacyCount : 0);
+        currentPeopleSuggestions = Array.isArray(suggestions) ? suggestions : [];
+        renderPeopleSuggestionsBanner();
+
         if (people.length === 0) {
             grid.innerHTML = renderEmptyState('fa-face-smile', t('empty_people_title'), t('empty_people_text'));
             return;
@@ -1196,6 +1391,7 @@ async function loadPeople() {
             });
         });
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         grid.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_people_error_title'), e.message);
     }
 }
@@ -1263,20 +1459,26 @@ function exitPeopleSelectionMode() {
 }
 
 async function loadPersonDetail(personId) {
+    const reqToken = navRequestToken;
     currentPersonId = personId;
     const container = document.getElementById('personPhotosGrid');
     const nameInput = document.getElementById('personNameInput');
     nameInput.value = '';
     container.innerHTML = '<div class="loading-spinner"><i class="fa-solid fa-circle-notch fa-spin"></i></div>';
     try {
-        const [people, photos] = await Promise.all([
-            API.get('/api/people'),
+        const [person, photos] = await Promise.all([
+            API.get(`/api/people/${encodeURIComponent(personId)}`),
             API.get(`/api/photos?personId=${encodeURIComponent(personId)}`)
         ]);
-        const person = people.find(p => p.id === personId);
+        if (reqToken !== navRequestToken) return;
         if (person) nameInput.value = person.name === 'Sin nombre' ? '' : person.name;
-        renderGroupedGrid(container, photos, { emptyIcon: 'fa-face-smile', emptyTitle: t('empty_person_detail_title') });
+        renderGroupedGrid(container, photos, {
+            removeFromPersonId: personId,
+            emptyIcon: 'fa-face-smile',
+            emptyTitle: t('empty_person_detail_title')
+        });
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         container.innerHTML = renderEmptyState('fa-triangle-exclamation', t('empty_generic_error_title'), e.message);
     }
 }
@@ -1284,6 +1486,7 @@ async function loadPersonDetail(personId) {
 // ============================== Lugares ==============================
 
 async function loadPlaces() {
+    const reqToken = navRequestToken;
     const mapDiv = document.getElementById('placesMap');
 
     // El mapa (Leaflet) se carga desde un CDN. Si no hay internet o el CDN no
@@ -1305,32 +1508,36 @@ async function loadPlaces() {
 
     try {
         const photos = await API.get('/api/photos');
-        const withGps = photos.filter(p => p.latitude && p.longitude);
+        if (reqToken !== navRequestToken) return;
+        const withGps = photos.filter(p =>
+            typeof p.latitude === 'number' && typeof p.longitude === 'number' &&
+            (p.latitude !== 0 || p.longitude !== 0)
+        );
 
         if (placesMapInstance._photoMarkers) {
             placesMapInstance._photoMarkers.forEach(m => placesMapInstance.removeLayer(m));
         }
         placesMapInstance._photoMarkers = [];
 
-        if (withGps.length === 0) return;
-
         const bounds = [];
-        withGps.slice(0, 2000).forEach(photo => {
-            const marker = L.marker([photo.latitude, photo.longitude]).addTo(placesMapInstance);
-            const popupDiv = document.createElement('div');
-            popupDiv.innerHTML = `<img src="/api/thumbnail?id=${photo.id}" alt="">`;
-            popupDiv.querySelector('img').addEventListener('click', () => {
-                if (typeof window.openLightboxAt === 'function') window.openLightboxAt([photo], 0, {});
+        if (withGps.length > 0) {
+            withGps.slice(0, 2000).forEach(photo => {
+                const marker = L.marker([photo.latitude, photo.longitude]).addTo(placesMapInstance);
+                const popupDiv = document.createElement('div');
+                popupDiv.innerHTML = `<img src="/api/thumbnail?id=${photo.id}" alt="">`;
+                popupDiv.querySelector('img').addEventListener('click', () => {
+                    if (typeof window.openLightboxAt === 'function') window.openLightboxAt([photo], 0, {});
+                });
+                marker.bindPopup(popupDiv);
+                placesMapInstance._photoMarkers.push(marker);
+                bounds.push([photo.latitude, photo.longitude]);
             });
-            marker.bindPopup(popupDiv);
-            placesMapInstance._photoMarkers.push(marker);
-            bounds.push([photo.latitude, photo.longitude]);
-        });
-
-        if (bounds.length > 0) placesMapInstance.fitBounds(bounds, { padding: [40, 40], maxZoom: 12 });
+            if (bounds.length > 0) placesMapInstance.fitBounds(bounds, { padding: [40, 40], maxZoom: 12 });
+        }
 
         setTimeout(() => placesMapInstance.invalidateSize(), 150);
     } catch (e) {
+        if (reqToken !== navRequestToken) return;
         Toast.error(t('toast_places_load_error', { error: e.message }));
     }
 }
@@ -1338,18 +1545,57 @@ async function loadPlaces() {
 // ============================== Configuración ==============================
 
 let pendingFolders = [];
+let pendingFaceScanMode = 'balanced';
+
+function setFaceScanModeUI(mode) {
+    const valid = ['eco', 'balanced', 'fast'].includes(mode) ? mode : 'balanced';
+    pendingFaceScanMode = valid;
+    document.querySelectorAll('#faceScanModeGroup .face-mode-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.mode === valid);
+    });
+}
+
+function updateFaceEngineStatusUI(st) {
+    const el = document.getElementById('faceEngineStatusText');
+    if (!el || !st) return;
+    const label = st.modelLabel || (st.engine === 'onnx' ? 'SCRFD-2.5G + EdgeFace-XS' : 'face-api.js');
+    let extra = '';
+    if (st.state === 'disabled') {
+        extra = t('settings_face_status_disabled');
+    } else if (st.state === 'paused_scan' || st.state === 'paused_busy') {
+        extra = t('settings_face_status_paused');
+    } else if (st.scanning && st.totalEligible > 0) {
+        extra = st.photosPerSec > 0
+            ? `${st.scannedCount}/${st.totalEligible} · ${st.photosPerSec} img/s`
+            : `${st.scannedCount}/${st.totalEligible}`;
+    } else if (st.totalEligible > 0 && st.unscannedCount === 0) {
+        extra = t('settings_face_status_ready');
+    } else {
+        extra = t('settings_face_status_idle');
+    }
+    el.textContent = `${label} · ${extra}`;
+}
+window.updateFaceEngineStatusUI = updateFaceEngineStatusUI;
 
 async function loadSettings() {
     try {
         const config = await API.get('/api/config');
+        window.appConfig = Object.assign(window.appConfig || {}, config || {});
+        if (config.version) {
+            const badge = document.getElementById('appVersionBadge');
+            if (badge) badge.textContent = `Local Photos v${config.version}`;
+        }
         pendingFolders = [...(config.folders || [])];
         renderFoldersList();
 
         document.getElementById('faceRecognitionToggle').checked = config.faceRecognitionEnabled !== false;
+        setFaceScanModeUI(config.faceScanMode || 'balanced');
         const thresh = config.clusterThreshold !== undefined ? config.clusterThreshold : 0.44;
         document.getElementById('clusterThresholdInput').value = thresh;
         updateThresholdText(thresh);
         applyThresholdDescription(); // localiza el texto de ayuda (Estricto/Permisivo) según el idioma
+
+        API.get('/api/faces/status').then(updateFaceEngineStatusUI).catch(() => {});
 
         document.getElementById('trashRetentionInput').value = config.trashRetentionDays || 30;
 
@@ -1378,11 +1624,11 @@ function applyThresholdDescription() {
 function renderFoldersList() {
     const list = document.getElementById('foldersList');
     if (pendingFolders.length === 0) {
-        list.innerHTML = `<p class="empty-folders-text" data-i18n="settings_no_folders">${t('settings_no_folders')}</p>`;
+        list.innerHTML = `<p class="empty-folders-text" data-i18n="settings_no_folders">${escapeHtml(t('settings_no_folders'))}</p>`;
         return;
     }
 
-    const removeLabel = t('settings_folder_remove');
+    const removeLabel = escapeHtml(t('settings_folder_remove'));
     list.innerHTML = pendingFolders.map((f, i) => `
         <div class="folder-row">
             <i class="fa-solid fa-hard-drive"></i>
@@ -1430,14 +1676,7 @@ function wireSettingsPage() {
                 }
             } catch (e) {
                 console.warn('[app] Error con el explorador nativo de carpetas:', e.message);
-                if (window.showDirectoryPicker) {
-                    try {
-                        const handle = await window.showDirectoryPicker();
-                        if (handle && handle.name) {
-                            document.getElementById('newFolderPathInput').value = handle.name;
-                        }
-                    } catch (e2) { /* cancelado */ }
-                }
+                Toast.error(t('toast_browse_folder_error'));
             } finally {
                 btnBrowse.disabled = false;
             }
@@ -1450,6 +1689,43 @@ function wireSettingsPage() {
 
     document.getElementById('clusterThresholdInput').addEventListener('input', (e) => updateThresholdText(e.target.value));
 
+    document.querySelectorAll('#faceScanModeGroup .face-mode-btn').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const mode = btn.dataset.mode;
+            setFaceScanModeUI(mode);
+            try {
+                await API.post('/api/config', { faceScanMode: mode });
+                if (window.appConfig) window.appConfig.faceScanMode = mode;
+                API.get('/api/faces/status').then(updateFaceEngineStatusUI).catch(() => {});
+            } catch (e) {}
+        });
+    });
+
+    const btnRescanFaces = document.getElementById('btnRescanFaces');
+    if (btnRescanFaces) {
+        btnRescanFaces.addEventListener('click', async () => {
+            const ok = await confirmDialog({
+                title: t('settings_face_rescan_confirm_title'),
+                message: t('settings_face_rescan_confirm_message'),
+                confirmLabel: t('settings_face_rescan_confirm_button'),
+                cancelLabel: t('dialog_cancel'),
+                danger: false
+            });
+            if (!ok) return;
+            btnRescanFaces.disabled = true;
+            try {
+                const res = await API.post('/api/faces/rescan', { onlyLegacy: false, preserveNames: true });
+                Toast.success(tn('toast_face_rescan_started', res.marked || 0));
+                if (typeof updateFacesIndicator === 'function') updateFacesIndicator();
+                API.get('/api/faces/status').then(updateFaceEngineStatusUI).catch(() => {});
+            } catch (e) {
+                Toast.error(t('toast_face_rescan_error', { error: e.message }));
+            } finally {
+                btnRescanFaces.disabled = false;
+            }
+        });
+    }
+
     document.getElementById('btnSaveConfig').addEventListener('click', async () => {
         const btn = document.getElementById('btnSaveConfig');
         const original = btn.textContent;
@@ -1460,6 +1736,7 @@ function wireSettingsPage() {
                 folders: pendingFolders,
                 clusterThreshold: parseFloat(document.getElementById('clusterThresholdInput').value),
                 faceRecognitionEnabled: document.getElementById('faceRecognitionToggle').checked,
+                faceScanMode: pendingFaceScanMode,
                 trashRetentionDays: parseInt(document.getElementById('trashRetentionInput').value, 10) || 30,
                 showHebrewDate: document.getElementById('showHebrewDateToggle').checked,
                 sortByHebrewDate: document.getElementById('sortByHebrewDateToggle').checked,
@@ -1469,6 +1746,7 @@ function wireSettingsPage() {
             // Refrescar la config cacheada y forzar re-render del timeline (por si cambió
             // la opción de fecha hebrea en encabezados/recuerdos).
             await loadAppConfig();
+            updateFacesIndicator();
             timelineDirty = true;
             await API.post('/api/scan/start', {});
             Toast.success(t('toast_settings_saved'));
@@ -1499,7 +1777,7 @@ function wireSettingsPage() {
     if (btnCheckUpdate) {
         btnCheckUpdate.addEventListener('click', async () => {
             btnCheckUpdate.disabled = true;
-            btnCheckUpdate.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${t('update_checking')}`;
+            btnCheckUpdate.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${escapeHtml(t('update_checking'))}`;
             if (updateNotice) {
                 updateNotice.style.display = 'none';
                 updateNotice.innerHTML = '';
@@ -1512,7 +1790,7 @@ function wireSettingsPage() {
                     const badge = document.getElementById('appVersionBadge');
                     if (badge) badge.textContent = `Local Photos v${res.currentVersion}`;
                 }
-                
+
                 if (res && res.hasUpdate && res.downloadUrl) {
                     if (updateNotice) {
                         updateNotice.style.display = 'block';
@@ -1520,24 +1798,25 @@ function wireSettingsPage() {
                         updateNotice.style.borderColor = 'rgba(34, 197, 94, 0.3)';
                         updateNotice.style.color = '#15803d';
                         updateNotice.innerHTML = `
-                            <strong style="display: block; margin-bottom: 8px;">${t('update_available', { version: res.latestVersion })}</strong>
+                            <strong style="display: block; margin-bottom: 8px;">${escapeHtml(t('update_available', { version: res.latestVersion }))}</strong>
                             <button id="btnStartDownloadUpdate" class="settings-btn-success" style="display: inline-flex; align-items: center; gap: 8px;">
-                                <i class="fa-solid fa-download"></i> ${t('update_btn_install')}
+                                <i class="fa-solid fa-download"></i> ${escapeHtml(t('update_btn_install'))}
                             </button>
                         `;
 
-                        document.getElementById('btnStartDownloadUpdate').addEventListener('click', async () => {
+                        const dlBtn = document.getElementById('btnStartDownloadUpdate');
+                        dlBtn.addEventListener('click', async () => {
                             try {
-                                document.getElementById('btnStartDownloadUpdate').disabled = true;
+                                dlBtn.disabled = true;
                                 if (progressContainer) {
                                     progressContainer.style.display = 'block';
                                     progressBar.style.width = '0%';
                                     progressPercent.textContent = '0%';
                                     progressLabel.textContent = t('update_downloading');
                                 }
-                                
+
                                 await API.post('/api/update/start', { downloadUrl: res.downloadUrl });
-                                
+
                                 if (progressInterval) clearInterval(progressInterval);
                                 progressInterval = setInterval(async () => {
                                     try {
@@ -1554,6 +1833,7 @@ function wireSettingsPage() {
                                             Toast.success(t('update_status_ready'));
                                         } else if (status.status === 'error') {
                                             clearInterval(progressInterval);
+                                            dlBtn.disabled = false;
                                             if (progressContainer) progressContainer.style.display = 'none';
                                             Toast.error(t('update_error') + ': ' + status.error);
                                         }
@@ -1563,9 +1843,23 @@ function wireSettingsPage() {
                                 }, 500);
 
                             } catch (err) {
+                                dlBtn.disabled = false;
+                                if (progressContainer) progressContainer.style.display = 'none';
                                 Toast.error(t('update_error') + ': ' + err.message);
                             }
                         });
+                    }
+                } else if (res && res.hasUpdate) {
+                    if (updateNotice) {
+                        const releaseUrl = res.releaseUrl || 'https://github.com/CHKI541/Local-Photos/releases';
+                        updateNotice.style.display = 'block';
+                        updateNotice.style.background = 'rgba(34, 197, 94, 0.12)';
+                        updateNotice.style.borderColor = 'rgba(34, 197, 94, 0.3)';
+                        updateNotice.style.color = '#15803d';
+                        updateNotice.innerHTML = `
+                            <strong style="display: block; margin-bottom: 6px;">${escapeHtml(t('update_available', { version: res.latestVersion }))}</strong>
+                            <a href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer" style="color: inherit; text-decoration: underline;">${escapeHtml(t('update_view_release'))}</a>
+                        `;
                     }
                 } else if (res && res.noReleases) {
                     if (updateNotice) {
@@ -1581,7 +1875,7 @@ function wireSettingsPage() {
                         updateNotice.style.background = 'rgba(99, 102, 241, 0.08)';
                         updateNotice.style.borderColor = 'rgba(99, 102, 241, 0.2)';
                         updateNotice.style.color = 'var(--text-primary)';
-                        updateNotice.textContent = t('update_already_latest', { version: res ? res.latestVersion : '2.2.1' });
+                        updateNotice.textContent = t('update_already_latest', { version: (res && res.latestVersion) || (window.appConfig && window.appConfig.version) || '' });
                     }
                 }
             } catch (e) {
@@ -1594,7 +1888,7 @@ function wireSettingsPage() {
                 }
             } finally {
                 btnCheckUpdate.disabled = false;
-                btnCheckUpdate.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> ${t('settings_check_update_button')}`;
+                btnCheckUpdate.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> <span>${escapeHtml(t('settings_check_update_button'))}</span>`;
             }
         });
     }
@@ -1641,14 +1935,24 @@ async function updateFacesIndicator() {
     const text = document.getElementById('facesStatusText');
     if (!pill || !text) return;
 
+    if (window.appConfig && window.appConfig.faceRecognitionEnabled === false) {
+        window.scanStatus.faceScanning = false;
+        pill.style.display = 'none';
+        return;
+    }
+
     if (window.scanStatus.faceTotalCount === 0 && !window._facesCountFetched) {
         window._facesCountFetched = true;
         try {
-            const unscannedRes = await API.get('/api/photos/unscanned?limit=1');
-            if (unscannedRes && typeof unscannedRes.totalEligible === 'number') {
-                window.scanStatus.faceTotalCount = unscannedRes.totalEligible;
-                window.scanStatus.faceScannedCount = unscannedRes.scannedCount;
-                if (unscannedRes.unscannedCount > 0) {
+            const st = await API.get('/api/faces/status');
+            if (st && typeof st.totalEligible === 'number') {
+                window.scanStatus.faceEngine = st.engine;
+                window.scanStatus.faceModelLabel = st.modelLabel;
+                window.scanStatus.faceState = st.state;
+                window.scanStatus.facePaused = Boolean(st.paused);
+                window.scanStatus.faceTotalCount = st.totalEligible;
+                window.scanStatus.faceScannedCount = st.scannedCount;
+                if (st.unscannedCount > 0) {
                     window.scanStatus.faceScanning = true;
                 }
             }
@@ -1657,7 +1961,8 @@ async function updateFacesIndicator() {
 
     if (window.scanStatus.faceScanning && window.scanStatus.faceTotalCount > 0 && window.scanStatus.faceScannedCount < window.scanStatus.faceTotalCount) {
         pill.style.display = 'flex';
-        text.textContent = t('header_analyzing_faces_progress', { done: window.scanStatus.faceScannedCount, total: window.scanStatus.faceTotalCount });
+        const key = window.scanStatus.facePaused ? 'header_analyzing_faces_paused' : 'header_analyzing_faces_progress';
+        text.textContent = t(key, { done: window.scanStatus.faceScannedCount, total: window.scanStatus.faceTotalCount });
     } else {
         pill.style.display = 'none';
     }
@@ -1695,6 +2000,10 @@ function wireHeaderRescan() {
     btn.addEventListener('click', async () => {
         if (window.scanStatus && window.scanStatus.scanning) {
             Toast.info(t('toast_scan_already'));
+            return;
+        }
+        if (window.appConfig && Array.isArray(window.appConfig.folders) && window.appConfig.folders.length === 0) {
+            Toast.info(t('toast_scan_no_folders'));
             return;
         }
         try {
@@ -1806,7 +2115,7 @@ function wirePeoplePage() {
         const name = document.getElementById('personNameInput').value.trim();
         if (!name || !currentPersonId) return;
         try {
-            await API.post(`/api/people/${currentPersonId}/name`, { name });
+            await API.post(`/api/people/${encodeURIComponent(currentPersonId)}/name`, { name });
             Toast.success(t('toast_name_saved'));
         } catch (e) {
             Toast.error(t('toast_name_save_error', { error: e.message }));
@@ -1839,7 +2148,12 @@ function wireAlbumsPages() {
     });
     titleEl.addEventListener('blur', () => {
         const name = titleEl.textContent.trim();
-        if (name) renameCurrentAlbum(name);
+        const orig = titleEl.dataset.originalName || '';
+        if (!name) {
+            titleEl.textContent = orig;
+            return;
+        }
+        if (name !== orig) renameCurrentAlbum(name);
     });
 }
 
@@ -1919,9 +2233,10 @@ function showShortcutsHelp() {
 // Selecciona todas las fotos de la vista actual (respetando el contexto: papelera/álbum).
 function selectAllVisible() {
     if (!currentGridPhotos || currentGridPhotos.length === 0) return;
+    const scope = activeGridContainerEl || document;
     currentGridPhotos.forEach(p => {
         selectedIds.add(p.id);
-        const el = document.querySelector(`.photo-item[data-id="${p.id}"]`);
+        const el = scope.querySelector(`.photo-item[data-id="${p.id}"]`);
         if (el) el.classList.add('selected');
     });
     lastSelectedPhotoId = currentGridPhotos[currentGridPhotos.length - 1].id;
@@ -2019,5 +2334,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 // usan estas funciones/variables globales para integrarse con la app principal.
 
 window.refreshActiveView = refreshActiveView;
+window.markTimelineDirty = () => { timelineDirty = true; };
+window.getSimpleGridType = () => (simpleGridContext ? simpleGridContext.type : null);
 window.getCurrentGridPhotos = () => currentGridPhotos;
 window.getSelectedIds = () => selectedIds;
